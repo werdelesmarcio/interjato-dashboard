@@ -1,7 +1,10 @@
 import "dotenv/config";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import os from "node:os";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import express from "express";
 import chokidar from "chokidar";
 import helmet from "helmet";
@@ -19,6 +22,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
 const documentsRoot = path.join(root, "documents");
 const port = Number(globalThis.process?.env?.PORT || 3001);
+const pendingDocumentAccess = new Map();
+const execFileAsync = promisify(execFile);
+const spreadsheetPreviewRoot = path.join(os.tmpdir(), "interjato-document-previews");
 
 function formatAuditDate(date = new Date()) {
   if (typeof date === "string") {
@@ -73,8 +79,13 @@ async function rebuildCatalog() {
       const previous = previousDocuments.find((item) => item.id === candidateId);
       const fileHash = await computeFileHash(filePath);
       const relativeSource = path.relative(documentsRoot, filePath);
+      const accessOverride = pendingDocumentAccess.get(candidateId);
 
       if (previous && previous.sourceHash === fileHash && previous.sourceFile === relativeSource) {
+        if (accessOverride) {
+          await prisma.$transaction((transaction) => applyDocumentAccess(transaction, candidateId, accessOverride));
+          pendingDocumentAccess.delete(candidateId);
+        }
         activeIds.push(previous.id);
         continue;
       }
@@ -83,6 +94,7 @@ async function rebuildCatalog() {
       if (document) {
         activeIds.push(document.id);
         const changed = !previous || previous.sourceHash !== document.sourceHash;
+        const requestedAccess = pendingDocumentAccess.get(document.id);
 
         const dbDocData = {
           title: document.title,
@@ -99,16 +111,24 @@ async function rebuildCatalog() {
           contentHtml: document.contentHtml || "",
           sourceFile: document.sourceFile || "",
           sourceHash: document.sourceHash || "",
+          accessMode: requestedAccess?.accessMode || previous?.accessMode || 'all',
         };
 
-        const upserted = await prisma.document.upsert({
-          where: { id: document.id },
-          update: dbDocData,
-          create: {
-            id: document.id,
-            ...dbDocData,
+        const upserted = await prisma.$transaction(async (transaction) => {
+          const savedDocument = await transaction.document.upsert({
+            where: { id: document.id },
+            update: dbDocData,
+            create: {
+              id: document.id,
+              ...dbDocData,
+            }
+          });
+          if (requestedAccess) {
+            await applyDocumentAccess(transaction, document.id, requestedAccess);
           }
+          return savedDocument;
         });
+        if (requestedAccess) pendingDocumentAccess.delete(document.id);
 
         const actor = upserted.approvedBy !== "Não identificado" ? upserted.approvedBy : "Sistema";
         for (const revision of document.revisoes || []) {
@@ -138,7 +158,7 @@ async function rebuildCatalog() {
         }
       }
     } catch (error) {
-      console.error(`Falha ao importar ${filePath}:`, error.message);
+      console.error(`Falha ao importar ${filePath}:`, error);
     }
   }
 
@@ -185,7 +205,7 @@ async function collectFiles(directory) {
   for (const entry of entries) {
     const entryPath = path.join(directory, entry.name);
     if (entry.isDirectory()) files.push(...await collectFiles(entryPath));
-    else if (/\.(pdf|docx)$/i.test(entry.name)) files.push(entryPath);
+    else if (/\.(pdf|docx|xlsx)$/i.test(entry.name)) files.push(entryPath);
   }
 
   return files;
@@ -287,7 +307,7 @@ const addUserValidationRules = [
   body('name').trim().notEmpty().withMessage('O nome é obrigatório.'),
   body('username').trim().isLength({ min: 3 }).withMessage('O nome de usuário deve ter no mínimo 3 caracteres.'),
   body('password').notEmpty().withMessage('A senha é obrigatória.'),
-  body('role').isIn(['user', 'admin', 'auditor', 'operador']).withMessage('A função fornecida é inválida.'),
+  body('role').isIn(['user', 'admin', 'auditor', 'operador', 'leitor']).withMessage('A função fornecida é inválida.'),
 ];
 
 const updateUserValidationRules = [
@@ -377,9 +397,10 @@ async function getDocumentRevisions(documentId) {
   });
 }
 
-async function formatDocumentsWithRevisions(docs) {
+async function formatDocumentsWithRevisions(docs, { includeAccessMetadata = false } = {}) {
+  const documentIds = docs.map((doc) => doc.id);
   const allRevs = await prisma.auditLog.findMany({
-    where: { type: { in: ["Revisão", "Aprovação"] } },
+    where: { type: { in: ["Revisão", "Aprovação"] }, documentId: { in: documentIds } },
     orderBy: { createdAt: 'asc' },
   });
 
@@ -400,11 +421,83 @@ async function formatDocumentsWithRevisions(docs) {
   }
 
   return docs
-    .map((doc) => ({
-      ...doc,
-      revisoes: revsByDoc.get(doc.id) || [],
-    }))
+    .map((doc) => {
+      const { accessGroups = [], accessMode, ...safeDocument } = doc;
+      return {
+        ...safeDocument,
+        ...(includeAccessMetadata ? {
+          accessMode,
+          accessGroupIds: accessGroups.map((membership) => membership.groupId),
+        } : {}),
+        revisoes: revsByDoc.get(doc.id) || [],
+      };
+    })
     .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+async function documentAccessWhere(user) {
+  if (user.role === 'admin') return {};
+  const memberships = await prisma.userAccessGroup.findMany({
+    where: { userId: user.userId },
+    select: { groupId: true },
+  });
+  const groupIds = memberships.map(({ groupId }) => groupId);
+  return {
+    OR: [
+      { accessMode: 'all' },
+      { accessMode: 'groups', accessGroups: { some: { groupId: { in: groupIds } } } },
+    ],
+  };
+}
+
+async function findDocumentForUser(documentId, user) {
+  const accessWhere = await documentAccessWhere(user);
+  return prisma.document.findFirst({ where: { id: documentId, ...accessWhere } });
+}
+
+async function findDocumentsForUser(user, extraWhere = {}) {
+  const accessWhere = await documentAccessWhere(user);
+  return prisma.document.findMany({
+    where: { ...extraWhere, ...accessWhere },
+    include: { accessGroups: { select: { groupId: true } } },
+  });
+}
+
+async function canAccessDocument(user, documentId) {
+  return Boolean(await findDocumentForUser(documentId, user));
+}
+
+async function normalizeDocumentAccess(accessMode, groupIds) {
+  if (!['all', 'groups'].includes(accessMode)) {
+    throw new Error('A política de acesso é inválida.');
+  }
+  if (!Array.isArray(groupIds) || groupIds.some((id) => !Number.isInteger(Number(id)) || Number(id) < 1)) {
+    throw new Error('Selecione grupos de acesso válidos.');
+  }
+  const normalizedGroupIds = [...new Set(groupIds.map(Number))];
+  if (accessMode === 'groups' && normalizedGroupIds.length === 0) {
+    throw new Error('Selecione ao menos um grupo ou altere o acesso para todos os usuários.');
+  }
+  if (normalizedGroupIds.length) {
+    const count = await prisma.accessGroup.count({ where: { id: { in: normalizedGroupIds } } });
+    if (count !== normalizedGroupIds.length) throw new Error('Um ou mais grupos selecionados não existem.');
+  }
+  return { accessMode, groupIds: normalizedGroupIds };
+}
+
+async function applyDocumentAccess(transaction, documentId, { accessMode, groupIds }) {
+    await transaction.document.update({ where: { id: documentId }, data: { accessMode } });
+    await transaction.documentAccessGroup.deleteMany({ where: { documentId } });
+    if (accessMode === 'groups') {
+      await transaction.documentAccessGroup.createMany({
+        data: groupIds.map((groupId) => ({ documentId, groupId })),
+      });
+    }
+}
+
+async function saveDocumentAccess(documentId, accessMode, groupIds) {
+  const access = await normalizeDocumentAccess(accessMode, groupIds);
+  await prisma.$transaction((transaction) => applyDocumentAccess(transaction, documentId, access));
 }
 
 async function syncDocumentNonConformityStatus(documentId) {
@@ -433,10 +526,10 @@ async function syncDocumentNonConformityStatus(documentId) {
   }
 }
 
-app.get("/api/documents", verifyToken, async (_request, response) => {
+app.get("/api/documents", verifyToken, async (request, response) => {
   try {
-    const docs = await prisma.document.findMany();
-    response.json(await formatDocumentsWithRevisions(docs));
+    const docs = await findDocumentsForUser(request.user);
+    response.json(await formatDocumentsWithRevisions(docs, { includeAccessMetadata: request.user.role === 'admin' }));
   } catch {
     response.status(500).json({ message: "Erro ao carregar catálogo documental." });
   }
@@ -457,10 +550,15 @@ app.get('/api/dashboard/reader-stats', verifyToken, async (_request, response) =
   }
 });
 
-app.get("/api/audit-log", verifyToken, async (_request, response) => {
-  if (_request.user.role === 'leitor') return response.sendStatus(403);
+app.get("/api/audit-log", verifyToken, async (request, response) => {
+  if (request.user.role === 'leitor') return response.sendStatus(403);
   try {
+    const visibleDocuments = await prisma.document.findMany({
+      where: await documentAccessWhere(request.user),
+      select: { id: true },
+    });
     const logs = await prisma.auditLog.findMany({
+      where: { documentId: { in: visibleDocuments.map(({ id }) => id) } },
       orderBy: { createdAt: 'desc' }
     });
     response.json(logs);
@@ -471,7 +569,7 @@ app.get("/api/audit-log", verifyToken, async (_request, response) => {
 
 app.get("/api/documents/:id/file", verifyToken, async (request, response) => {
   try {
-    const document = await prisma.document.findUnique({ where: { id: request.params.id } });
+    const document = await findDocumentForUser(request.params.id, request.user);
     if (!document?.sourceFile) return response.status(404).json({ message: "Arquivo não encontrado." });
 
     const filePath = path.resolve(documentsRoot, document.sourceFile);
@@ -485,13 +583,58 @@ app.get("/api/documents/:id/file", verifyToken, async (request, response) => {
   }
 });
 
+app.get("/api/documents/:id/preview", verifyToken, async (request, response) => {
+  let workDirectory;
+  try {
+    const document = await findDocumentForUser(request.params.id, request.user);
+    if (!document?.sourceFile || !/\.(xlsx|docx)$/i.test(document.sourceFile)) {
+      return response.status(404).json({ message: "Prévia do documento não encontrada." });
+    }
+
+    const sourcePath = path.resolve(documentsRoot, document.sourceFile);
+    if (!sourcePath.startsWith(`${documentsRoot}${path.sep}`)) {
+      return response.status(400).json({ message: "Caminho de arquivo inválido." });
+    }
+
+    const sourceHash = document.sourceHash || await computeFileHash(sourcePath);
+    const previewPath = path.join(spreadsheetPreviewRoot, `${sourceHash}.pdf`);
+    await fs.mkdir(spreadsheetPreviewRoot, { recursive: true });
+    try {
+      await fs.access(previewPath);
+    } catch {
+      workDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "interjato-office-preview-"));
+      const profilePath = path.join(workDirectory, "lo-profile");
+      const outputPath = path.join(workDirectory, `${path.basename(sourcePath, path.extname(sourcePath))}.pdf`);
+      await fs.mkdir(profilePath);
+      await execFileAsync("libreoffice", [
+        `-env:UserInstallation=${pathToFileURL(profilePath).href}`,
+        "--headless", "--convert-to", "pdf", "--outdir", workDirectory, sourcePath,
+      ], { timeout: 60000, maxBuffer: 2 * 1024 * 1024 });
+      const outputStats = await fs.stat(outputPath);
+      if (!outputStats.size) throw new Error("A conversão não gerou um PDF válido.");
+      await fs.copyFile(outputPath, previewPath);
+    }
+
+    response.type("application/pdf");
+    return response.sendFile(previewPath);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return response.status(503).json({ message: "A prévia de XLSX/DOCX requer o LibreOffice instalado no servidor." });
+    }
+    console.error("Falha ao gerar prévia PDF do documento:", error);
+    return response.status(500).json({ message: "Não foi possível gerar a prévia PDF do documento." });
+  } finally {
+    if (workDirectory) await fs.rm(workDirectory, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
 app.post("/api/documents/:id/review", verifyToken, async (req, res) => {
   // Apenas operadores e admins podem marcar/desmarcar revisão operacional
   if (req.user.role !== 'operador' && req.user.role !== 'admin') {
     return res.status(403).json({ message: 'Acesso negado. Apenas operadores e administradores podem marcar/desmarcar revisão.' });
   }
   try {
-    const document = await prisma.document.findUnique({ where: { id: req.params.id } });
+    const document = await findDocumentForUser(req.params.id, req.user);
     if (!document) return res.status(404).json({ message: "Documento não encontrado." });
 
     const nextNeedsReview = !document.needsReview;
@@ -604,7 +747,7 @@ app.post("/api/documents/:id/approve", verifyToken, async (req, res) => {
     return res.status(403).json({ message: 'Acesso negado. Apenas usuários e administradores podem aprovar revisões de documentos.' });
   }
   try {
-    const document = await prisma.document.findUnique({ where: { id: req.params.id } });
+    const document = await findDocumentForUser(req.params.id, req.user);
     if (!document) {
       return res.status(404).json({ message: 'Documento não encontrado.' });
     }
@@ -627,7 +770,7 @@ app.post("/api/documents/:id/disapprove", verifyToken, async (req, res) => {
     return res.status(403).json({ message: 'Acesso negado. Apenas usuários e administradores podem desaprovar revisões de documentos.' });
   }
   try {
-    const document = await prisma.document.findUnique({ where: { id: req.params.id } });
+    const document = await findDocumentForUser(req.params.id, req.user);
     if (!document) {
       return res.status(404).json({ message: 'Documento não encontrado.' });
     }
@@ -640,6 +783,45 @@ app.post("/api/documents/:id/disapprove", verifyToken, async (req, res) => {
 });
 
 // Rotas de Usuários
+app.get('/api/access-groups', verifyToken, async (req, res) => {
+    if (req.user.role !== 'admin') return res.status(403).json({ message: 'Acesso negado.' });
+    const groups = await prisma.accessGroup.findMany({
+        orderBy: { name: 'asc' },
+        include: { _count: { select: { users: true, documents: true } } },
+    });
+    res.json(groups);
+});
+
+app.post('/api/access-groups', verifyToken, async (req, res) => {
+    if (req.user.role !== 'admin') return res.status(403).json({ message: 'Acesso negado.' });
+    const name = String(req.body?.name || '').trim();
+    const description = String(req.body?.description || '').trim();
+    if (name.length < 2 || name.length > 60) {
+        return res.status(400).json({ message: 'O nome do grupo deve ter entre 2 e 60 caracteres.' });
+    }
+    if (description.length > 250) return res.status(400).json({ message: 'A descrição não pode exceder 250 caracteres.' });
+    try {
+        const group = await prisma.accessGroup.create({ data: { name, description } });
+        res.status(201).json({ ...group, _count: { users: 0, documents: 0 } });
+    } catch (error) {
+        if (error.code === 'P2002') return res.status(409).json({ message: 'Já existe um grupo com esse nome.' });
+        res.status(500).json({ message: 'Não foi possível criar o grupo de acesso.' });
+    }
+});
+
+app.delete('/api/access-groups/:id', verifyToken, async (req, res) => {
+    if (req.user.role !== 'admin') return res.status(403).json({ message: 'Acesso negado.' });
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Grupo inválido.' });
+    const group = await prisma.accessGroup.findUnique({ where: { id }, include: { _count: { select: { documents: true } } } });
+    if (!group) return res.status(404).json({ message: 'Grupo não encontrado.' });
+    if (group._count.documents > 0) {
+        return res.status(409).json({ message: 'Este grupo está associado a documentos. Remova ou altere essas permissões antes de excluí-lo.' });
+    }
+    await prisma.accessGroup.delete({ where: { id } });
+    res.status(204).send();
+});
+
 app.get('/api/users', verifyToken, async (req, res) => {
     if (req.user.role !== 'admin') {
         return res.status(403).json({ message: 'Acesso negado.' });
@@ -668,6 +850,19 @@ app.put('/api/users/:id', verifyToken, updateUserValidationRules, validateReques
         return res.status(result.status).json({ message: result.error });
     }
     res.json(result.user);
+});
+
+app.patch('/api/documents/:id/access', verifyToken, async (req, res) => {
+    if (req.user.role !== 'admin') return res.status(403).json({ message: 'Acesso negado.' });
+    const document = await findDocumentForUser(req.params.id, req.user);
+    if (!document) return res.status(404).json({ message: 'Documento não encontrado.' });
+    try {
+        const { accessMode, groupIds } = req.body || {};
+        await saveDocumentAccess(document.id, accessMode, groupIds);
+        res.json({ ok: true });
+    } catch (error) {
+        res.status(400).json({ message: error.message || 'Não foi possível atualizar as permissões do documento.' });
+    }
 });
 
 app.delete('/api/users/:id', verifyToken, async (req, res) => {
@@ -700,7 +895,7 @@ function isValidDocumentMagicBytes(buffer, ext) {
   if (ext === ".pdf") {
     return buffer.subarray(0, 4).toString("ascii") === "%PDF";
   }
-  if (ext === ".docx") {
+  if (ext === ".docx" || ext === ".xlsx") {
     return buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04;
   }
   return false;
@@ -727,8 +922,8 @@ app.post(
         .join("")
         .trim();
       const ext = path.extname(safeFileName).toLowerCase();
-      if (!safeFileName || (ext !== ".pdf" && ext !== ".docx")) {
-        return res.status(400).json({ message: "Nome ou extensão de arquivo inválida. Envie apenas .pdf ou .docx." });
+      if (!safeFileName || ![".pdf", ".docx", ".xlsx"].includes(ext)) {
+        return res.status(400).json({ message: "Nome ou extensão de arquivo inválida. Envie apenas .pdf, .docx ou .xlsx." });
       }
 
       const documentId = extractDocumentId(safeFileName);
@@ -740,6 +935,15 @@ app.post(
         return res.status(400).json({ message: `O documento ${documentId} deve ser salvo na pasta ${expectedFolder}.` });
       }
 
+      let requestedAccess;
+      try {
+        const accessMode = String(req.get('X-Access-Mode') || 'all');
+        const groupIds = JSON.parse(String(req.get('X-Access-Group-Ids') || '[]'));
+        requestedAccess = await normalizeDocumentAccess(accessMode, groupIds);
+      } catch (error) {
+        return res.status(400).json({ message: error.message || 'Permissões de acesso inválidas.' });
+      }
+
       const fileBuffer = req.body;
       if (!Buffer.isBuffer(fileBuffer) || fileBuffer.length === 0) {
         return res.status(400).json({ message: "Arquivo vazio ou inválido." });
@@ -748,7 +952,7 @@ app.post(
         return res.status(400).json({ message: "Arquivo excede o limite máximo de 20 MB." });
       }
       if (!isValidDocumentMagicBytes(fileBuffer, ext)) {
-        return res.status(400).json({ message: "O conteúdo do arquivo não corresponde a um PDF ou DOCX válido." });
+        return res.status(400).json({ message: "O conteúdo do arquivo não corresponde a um PDF, DOCX ou XLSX válido." });
       }
 
       const folderPath = path.resolve(documentsRoot, rawFolder);
@@ -756,6 +960,12 @@ app.post(
       if (!destPath.startsWith(`${folderPath}${path.sep}`)) {
         return res.status(400).json({ message: "Caminho de destino inválido." });
       }
+
+      if (requestedAccess.accessMode === 'groups') {
+        const existingDocument = await prisma.document.findUnique({ where: { id: documentId }, select: { id: true } });
+        if (existingDocument) await saveDocumentAccess(documentId, requestedAccess.accessMode, requestedAccess.groupIds);
+      }
+      pendingDocumentAccess.set(documentId, requestedAccess);
 
       let existed = false;
       try {
@@ -765,10 +975,19 @@ app.post(
         existed = false;
       }
 
-      await fs.mkdir(folderPath, { recursive: true });
-      await fs.writeFile(destPath, fileBuffer);
+      try {
+        await fs.mkdir(folderPath, { recursive: true });
+        await fs.writeFile(destPath, fileBuffer);
+      } catch (error) {
+        pendingDocumentAccess.delete(documentId);
+        throw error;
+      }
 
       await queueCatalogRebuild();
+      if (pendingDocumentAccess.has(documentId)) {
+        pendingDocumentAccess.delete(documentId);
+        return res.status(500).json({ message: 'O arquivo foi recebido, mas não foi possível aplicar suas permissões. O documento permanece bloqueado para usuários sem acesso.' });
+      }
 
       const docId = extractDocumentId(destPath);
       await appendAuditLog({
@@ -784,13 +1003,13 @@ app.post(
           : `Novo arquivo enviado via painel admin para ${rawFolder}/${safeFileName}`,
       });
 
-      const docs = await prisma.document.findMany();
+      const docs = await findDocumentsForUser(req.user);
       res.status(existed ? 200 : 201).json({
         ok: true,
         replaced: existed,
         file: `${rawFolder}/${safeFileName}`,
         documentId: docId,
-        documents: await formatDocumentsWithRevisions(docs),
+        documents: await formatDocumentsWithRevisions(docs, { includeAccessMetadata: true }),
       });
     } catch (error) {
       console.error("Erro no upload de documento:", error);
@@ -804,15 +1023,20 @@ app.post("/api/reimport", verifyToken, async (req, res) => {
     return res.status(403).json({ message: 'Acesso negado. Apenas administradores podem forçar reimportação.' });
   }
   await rebuildCatalog();
-  const docs = await prisma.document.findMany();
-  res.json({ ok: true, documents: await formatDocumentsWithRevisions(docs) });
+  const docs = await findDocumentsForUser(req.user);
+  res.json({ ok: true, documents: await formatDocumentsWithRevisions(docs, { includeAccessMetadata: true }) });
 });
 
 // Rotas de Não-Conformidade (NonConformity)
 app.get("/api/non-conformities", verifyToken, async (req, res) => {
   if (req.user.role === 'leitor') return res.sendStatus(403);
   try {
+    const visibleDocuments = await prisma.document.findMany({
+      where: await documentAccessWhere(req.user),
+      select: { id: true },
+    });
     const list = await prisma.nonConformity.findMany({
+      where: { documentId: { in: visibleDocuments.map(({ id }) => id) } },
       orderBy: { createdAt: 'desc' }
     });
     res.json(list);
@@ -829,6 +1053,9 @@ app.post("/api/non-conformities", verifyToken, async (req, res) => {
     const { documentId, documentName, description } = req.body;
     if (!documentId || !documentName || !description) {
       return res.status(400).json({ message: "Todos os campos são obrigatórios." });
+    }
+    if (!await canAccessDocument(req.user, documentId)) {
+      return res.status(404).json({ message: "Documento não encontrado." });
     }
     if (description.length > 5000) {
       return res.status(400).json({ message: "A descrição não pode exceder 5000 caracteres." });
@@ -885,6 +1112,7 @@ app.post("/api/non-conformities/:id/treat", verifyToken, async (req, res) => {
 
     const nc = await prisma.nonConformity.findUnique({ where: { id: Number(id) } });
     if (!nc) return res.status(404).json({ message: "Não-conformidade não encontrada." });
+    if (!await canAccessDocument(req.user, nc.documentId)) return res.status(404).json({ message: "Não-conformidade não encontrada." });
     if (nc.status !== 'Pendente') {
       return res.status(400).json({ message: "Apenas não-conformidades pendentes podem ser tratadas." });
     }
@@ -929,6 +1157,7 @@ app.post("/api/non-conformities/:id/approve", verifyToken, async (req, res) => {
 
     const nc = await prisma.nonConformity.findUnique({ where: { id: Number(id) } });
     if (!nc) return res.status(404).json({ message: "Não-conformidade não encontrada." });
+    if (!await canAccessDocument(req.user, nc.documentId)) return res.status(404).json({ message: "Não-conformidade não encontrada." });
     if (nc.status !== 'Tratada') {
       return res.status(400).json({ message: "Esta não-conformidade ainda não foi tratada pelo operador." });
     }
@@ -975,6 +1204,7 @@ app.post("/api/non-conformities/:id/reject", verifyToken, async (req, res) => {
 
     const nc = await prisma.nonConformity.findUnique({ where: { id: Number(id) } });
     if (!nc) return res.status(404).json({ message: "Não-conformidade não encontrada." });
+    if (!await canAccessDocument(req.user, nc.documentId)) return res.status(404).json({ message: "Não-conformidade não encontrada." });
     if (nc.status !== 'Tratada') {
       return res.status(400).json({ message: "Apenas não-conformidades tratadas podem ser reprovadas." });
     }
@@ -1030,7 +1260,7 @@ app.post("/api/documents/:id/user-approve", verifyToken, async (req, res) => {
     return res.status(403).json({ message: "Apenas usuários e administradores podem aprovar revisões." });
   }
   try {
-    const document = await prisma.document.findUnique({ where: { id: req.params.id } });
+    const document = await findDocumentForUser(req.params.id, req.user);
     if (!document) return res.status(404).json({ message: "Documento não encontrado." });
     if (document.needsReview) {
       return res.status(400).json({ message: "Aguarde até que o operador conclua a revisão." });
@@ -1051,7 +1281,7 @@ app.post("/api/documents/:id/user-disapprove", verifyToken, async (req, res) => 
     return res.status(403).json({ message: "Apenas usuários e administradores podem desaprovar revisões." });
   }
   try {
-    const document = await prisma.document.findUnique({ where: { id: req.params.id } });
+    const document = await findDocumentForUser(req.params.id, req.user);
     if (!document) return res.status(404).json({ message: "Documento não encontrado." });
 
     res.json(await disapproveDocumentRevision(document, req.user));
@@ -1066,7 +1296,7 @@ app.post("/api/documents/:id/auditor-viewed", verifyToken, async (req, res) => {
     return res.status(403).json({ message: "Apenas auditores e administradores podem marcar como visualizado." });
   }
   try {
-    const document = await prisma.document.findUnique({ where: { id: req.params.id } });
+    const document = await findDocumentForUser(req.params.id, req.user);
     if (!document) return res.status(404).json({ message: "Documento não encontrado." });
     if (document.needsReview || document.approvedBy === "Não identificado") {
       return res.status(400).json({ message: "O documento precisa ser revisado e aprovado antes do visto do auditor." });

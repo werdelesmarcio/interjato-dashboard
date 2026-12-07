@@ -16,6 +16,7 @@ model User {
   authProvider String   @default("local")
   mfaEnabled   Boolean  @default(false)
   mfaSecret    String?
+  accessGroups UserAccessGroup[]
 }
 
 model Document {
@@ -36,7 +37,38 @@ model Document {
   contentHtml             String
   sourceFile              String
   sourceHash              String
+  accessMode              String   @default("all")
+  accessGroups            DocumentAccessGroup[]
   updatedAt               DateTime @updatedAt
+}
+
+model AccessGroup {
+  id          Int                    @id @default(autoincrement())
+  name        String                 @unique
+  description String                 @default("")
+  users       UserAccessGroup[]
+  documents   DocumentAccessGroup[]
+  createdAt   DateTime               @default(now())
+}
+
+model UserAccessGroup {
+  userId  Int
+  groupId Int
+  user    User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  group   AccessGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@id([userId, groupId])
+  @@index([groupId])
+}
+
+model DocumentAccessGroup {
+  documentId String
+  groupId    Int
+  document   Document    @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  group      AccessGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@id([documentId, groupId])
+  @@index([groupId])
 }
 
 model AuditLog {

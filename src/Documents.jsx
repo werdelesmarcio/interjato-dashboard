@@ -1,5 +1,5 @@
 import { useState, useMemo, useContext, useEffect, useCallback } from "react";
-import { Search, CheckCircle2, FileText, Flame, Zap, HeartPulse, WifiOff, Activity, Radar, Gauge, ListChecks, Database, ScrollText, RefreshCw, Upload, X } from "lucide-react";
+import { Search, CheckCircle2, FileText, Flame, Zap, HeartPulse, WifiOff, Activity, Radar, Gauge, ListChecks, Database, ScrollText, RefreshCw, Upload, X, LockKeyhole } from "lucide-react";
 import { DashboardContext } from './DashboardContext';
 
 // Ícones e funções utilitárias necessárias para este componente
@@ -112,6 +112,47 @@ export default function Documents() {
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [uploadQueue, setUploadQueue] = useState([]);
   const [isUploading, setIsUploading] = useState(false);
+  const [accessGroups, setAccessGroups] = useState([]);
+  const [accessEditing, setAccessEditing] = useState(null);
+  const [accessMode, setAccessMode] = useState('all');
+  const [accessGroupIds, setAccessGroupIds] = useState([]);
+  const [uploadAccessMode, setUploadAccessMode] = useState('all');
+  const [uploadAccessGroupIds, setUploadAccessGroupIds] = useState([]);
+
+  useEffect(() => {
+    if (user?.role !== 'admin') return;
+    fetch('/api/access-groups')
+      .then(async (response) => {
+        const data = await response.json().catch(() => []);
+        if (!response.ok) throw new Error(data.message || 'Não foi possível carregar os grupos de acesso.');
+        setAccessGroups(data);
+      })
+      .catch((error) => console.error('Falha ao carregar grupos de acesso:', error));
+  }, [user?.role]);
+
+  const openAccessEditor = (document, event) => {
+    event.stopPropagation();
+    setAccessEditing(document);
+    setAccessMode(document.accessMode || 'all');
+    setAccessGroupIds(document.accessGroupIds || []);
+  };
+
+  const saveAccessSettings = async (event) => {
+    event.preventDefault();
+    try {
+      const response = await fetch(`/api/documents/${encodeURIComponent(accessEditing.id)}/access`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessMode, groupIds: accessGroupIds }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || 'Não foi possível salvar as permissões.');
+      setAccessEditing(null);
+      await refreshAllData();
+    } catch (error) {
+      alert(error.message);
+    }
+  };
 
   const availableCategories = useMemo(() => {
     const existingCategories = new Set((documents || []).map((doc) => doc.category).filter(Boolean));
@@ -127,7 +168,7 @@ export default function Documents() {
   }, [availableCategories, categoryFilter]);
 
   const handleSelectFiles = (fileList) => {
-    const selected = Array.from(fileList || []).filter((f) => /\.(pdf|docx)$/i.test(f.name));
+    const selected = Array.from(fileList || []).filter((f) => /\.(pdf|docx|xlsx)$/i.test(f.name));
     const items = selected.map((file) => {
       const folder = inferUploadFolder(file.name);
       const targetSource = folder ? `${folder}/${file.name}` : "";
@@ -147,7 +188,7 @@ export default function Documents() {
 
   const handleUploadSubmit = async (e) => {
     e.preventDefault();
-    if (uploadQueue.length === 0 || isUploading || uploadQueue.some((item) => !item.folder)) return;
+    if (uploadQueue.length === 0 || isUploading || uploadQueue.some((item) => !item.folder) || (uploadAccessMode === 'groups' && uploadAccessGroupIds.length === 0)) return;
     setIsUploading(true);
 
     let anySuccess = false;
@@ -163,6 +204,8 @@ export default function Documents() {
           headers: {
             "X-Target-Folder": item.folder,
             "X-File-Name": encodeURIComponent(item.file.name),
+            "X-Access-Mode": uploadAccessMode,
+            "X-Access-Group-Ids": JSON.stringify(uploadAccessGroupIds),
             "Content-Type": item.file.type || "application/octet-stream",
           },
           body: item.file,
@@ -279,6 +322,9 @@ export default function Documents() {
     return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
   }, [filtered]);
 
+  const uploadSubmitDisabled = isUploading || uploadQueue.length === 0 || uploadQueue.some((item) => !item.folder)
+    || (uploadAccessMode === 'groups' && uploadAccessGroupIds.length === 0);
+
   // Adiciona um estado de carregamento ou mensagem de "nenhum documento"
   if (!documents) {
     return <div>Carregando documentos...</div>;
@@ -363,10 +409,21 @@ export default function Documents() {
                         </div>
                       ) : null}
                     </div>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: 'center', justifyContent: 'space-between' }}>
                       <span className="plan-category" style={{ fontSize: 9.5, padding: "2px 6px", borderRadius: 1, background: `${accent}1F`, color: accent }}>
                         {plan.category}
                       </span>
+                      {user.role === 'admin' && (
+                        <button
+                          type="button"
+                          onClick={(event) => openAccessEditor(plan, event)}
+                          title="Configurar quem pode acessar este documento"
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 5, background: 'transparent', border: '1px solid #33445A', borderRadius: 1, color: plan.accessMode === 'groups' ? '#FFC24D' : '#8FA0B3', padding: '4px 7px', fontSize: 10, cursor: 'pointer' }}
+                        >
+                          <LockKeyhole size={12} />
+                          {plan.accessMode === 'groups' ? 'Acesso restrito' : 'Todos os usuários'}
+                        </button>
+                      )}
                     </div>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "auto", paddingTop: 8, borderTop: "1px solid #1E2836" }}>
                       <div>
@@ -434,6 +491,59 @@ export default function Documents() {
         )}
       </div>
 
+      {accessEditing && (
+        <div
+          onClick={() => setAccessEditing(null)}
+          style={{ position: 'fixed', inset: 0, background: 'rgba(4,6,9,0.82)', zIndex: 1100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem' }}
+        >
+          <form
+            onSubmit={saveAccessSettings}
+            onClick={(event) => event.stopPropagation()}
+            style={{ width: 'min(520px, 100%)', background: '#121821', border: '1px solid #1E2836', borderRadius: 1, padding: 22, color: '#E7ECF2' }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginBottom: 18 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 17 }}>Acesso ao documento</h2>
+                <p style={{ margin: '5px 0 0', color: '#8FA0B3', fontSize: 12 }}>{accessEditing.id} · {accessEditing.title}</p>
+              </div>
+              <button type="button" onClick={() => setAccessEditing(null)} aria-label="Fechar" style={{ background: 'none', border: 'none', color: '#8FA0B3', cursor: 'pointer' }}><X size={18} /></button>
+            </div>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 9, padding: '10px 12px', border: '1px solid #33445A', borderRadius: 1, marginBottom: 9, cursor: 'pointer' }}>
+              <input type="radio" name="document-access-mode" checked={accessMode === 'all'} onChange={() => setAccessMode('all')} />
+              <span>Todos os usuários autenticados</span>
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 9, padding: '10px 12px', border: '1px solid #33445A', borderRadius: 1, marginBottom: 12, cursor: 'pointer' }}>
+              <input type="radio" name="document-access-mode" checked={accessMode === 'groups'} onChange={() => setAccessMode('groups')} />
+              <span>Apenas grupos selecionados</span>
+            </label>
+
+            {accessMode === 'groups' && (
+              <fieldset style={{ display: 'flex', flexDirection: 'column', gap: 10, border: '1px solid #33445A', borderRadius: 1, padding: 12, margin: '0 0 18px' }}>
+                <legend style={{ padding: '0 5px', fontSize: 11, color: '#8FA0B3' }}>Grupos autorizados</legend>
+                {accessGroups.length === 0 ? <span style={{ fontSize: 12, color: '#FFC24D' }}>Cadastre grupos na página Usuários antes de restringir documentos.</span> : accessGroups.map((group) => (
+                  <label key={group.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={accessGroupIds.includes(group.id)}
+                      onChange={() => setAccessGroupIds((current) => current.includes(group.id)
+                        ? current.filter((id) => id !== group.id)
+                        : [...current, group.id])}
+                    />
+                    {group.name}
+                  </label>
+                ))}
+              </fieldset>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" onClick={() => setAccessEditing(null)} style={{ background: '#1B2530', border: '1px solid #33445A', borderRadius: 1, color: '#8FA0B3', padding: '8px 12px', cursor: 'pointer' }}>Cancelar</button>
+              <button type="submit" disabled={accessMode === 'groups' && accessGroupIds.length === 0} style={{ background: '#FF8F3D', border: 'none', borderRadius: 1, color: '#1A1006', padding: '8px 14px', fontWeight: 600, cursor: 'pointer', opacity: accessMode === 'groups' && accessGroupIds.length === 0 ? 0.5 : 1 }}>Salvar permissões</button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {showUploadModal && (
         <div
           onClick={() => !isUploading && setShowUploadModal(false)}
@@ -477,16 +587,46 @@ export default function Documents() {
                 }}
               >
                 <Upload size={20} color="#FF8F3D" />
-                <span>Clique para selecionar um ou mais arquivos (.pdf ou .docx)</span>
+                <span>Clique para selecionar um ou mais arquivos (.pdf, .docx ou .xlsx)</span>
                 <input
                   type="file"
-                  accept=".pdf,.docx"
+                  accept=".pdf,.docx,.xlsx"
                   multiple
                   disabled={isUploading}
                   onChange={(e) => handleSelectFiles(e.target.files)}
                   style={{ display: "none" }}
                 />
               </label>
+
+              <fieldset style={{ display: 'flex', flexDirection: 'column', gap: 10, border: '1px solid #33445A', borderRadius: 1, padding: 12, margin: '0 0 16px' }}>
+                <legend style={{ padding: '0 5px', fontSize: 11, color: '#8FA0B3' }}>Quem poderá acessar os arquivos enviados?</legend>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                  <input type="radio" name="upload-access-mode" checked={uploadAccessMode === 'all'} onChange={() => setUploadAccessMode('all')} disabled={isUploading} />
+                  Todos os usuários autenticados
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                  <input type="radio" name="upload-access-mode" checked={uploadAccessMode === 'groups'} onChange={() => setUploadAccessMode('groups')} disabled={isUploading} />
+                  Apenas grupos selecionados
+                </label>
+                {uploadAccessMode === 'groups' && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 16px', paddingLeft: 24 }}>
+                    {accessGroups.length === 0 ? <span style={{ fontSize: 11, color: '#FFC24D' }}>Cadastre grupos na página Usuários antes de restringir os arquivos.</span> : accessGroups.map((group) => (
+                      <label key={group.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={uploadAccessGroupIds.includes(group.id)}
+                          onChange={() => setUploadAccessGroupIds((current) => current.includes(group.id)
+                            ? current.filter((id) => id !== group.id)
+                            : [...current, group.id])}
+                          disabled={isUploading}
+                        />
+                        {group.name}
+                      </label>
+                    ))}
+                  </div>
+                )}
+                <small style={{ color: '#56667A', fontSize: 10 }}>A política escolhida vale para todos os arquivos deste envio e também atualiza o acesso ao substituir um documento.</small>
+              </fieldset>
 
               {uploadQueue.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 18 }}>
@@ -540,12 +680,12 @@ export default function Documents() {
                 </button>
                 <button
                   type="submit"
-                  disabled={isUploading || uploadQueue.length === 0 || uploadQueue.some((item) => !item.folder)}
+                  disabled={uploadSubmitDisabled}
                   style={{
                     background: "#FF8F3D", border: "none", color: "#1A1006",
                     borderRadius: 1, padding: "9px 18px", fontSize: 12.5, fontWeight: 600,
-                    cursor: isUploading || uploadQueue.length === 0 || uploadQueue.some((item) => !item.folder) ? "not-allowed" : "pointer",
-                    opacity: isUploading || uploadQueue.length === 0 || uploadQueue.some((item) => !item.folder) ? 0.5 : 1,
+                    cursor: uploadSubmitDisabled ? "not-allowed" : "pointer",
+                    opacity: uploadSubmitDisabled ? 0.5 : 1,
                   }}
                 >
                   {isUploading ? "Enviando..." : `Enviar ${uploadQueue.length || ""} arquivo(s)`}

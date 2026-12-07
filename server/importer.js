@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { PDFParse } from "pdf-parse";
 import mammoth from "mammoth";
+import JSZip from "jszip";
 import * as cheerio from "cheerio";
 import { JSDOM } from "jsdom";
 import DOMPurify from "dompurify";
@@ -11,6 +12,10 @@ const CODE_PATTERN = /\b((?:POL|PL|PG|IT|REG)[-\s]?\d{2,})\b/i;
 
 const domWindow = new JSDOM("").window;
 const purify = DOMPurify(domWindow);
+const KNOWN_SPREADSHEET_HEADERS = [
+  "seq", "fonte", "risco", "area", "comentario", "gravidade", "probabilidade",
+  "significancia", "controlesexistentes", "eficcontroles", "niveldecisao", "plano",
+];
 
 function escapeHtml(text) {
   return String(text)
@@ -19,6 +24,120 @@ function escapeHtml(text) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function spreadsheetHeaderIndex(rows) {
+  const scoreRow = (row) => row.reduce((score, cell) => {
+    const normalized = String(cell || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    return score + Number(KNOWN_SPREADSHEET_HEADERS.some((header) => normalized === header || normalized.startsWith(header)));
+  }, 0);
+  const scores = rows.map(scoreRow);
+  const bestScore = Math.max(...scores, 0);
+  return bestScore >= 3 ? scores.indexOf(bestScore) : 0;
+}
+
+async function repairDocxFieldMarkers(buffer) {
+  const zip = await JSZip.loadAsync(buffer);
+  const documentXml = zip.file("word/document.xml");
+  if (!documentXml) return buffer;
+
+  const xml = await documentXml.async("string");
+  let fieldDepth = 0;
+  let repaired = false;
+  const normalizedXml = xml.replace(/<w:fldChar\b[^>]*\/?\s*>/g, (tag) => {
+    const type = tag.match(/\bw:fldCharType=["']([^"']+)["']/)?.[1];
+    if (type === "begin") {
+      fieldDepth += 1;
+      return tag;
+    }
+    if (type === "separate" && fieldDepth === 0) {
+      repaired = true;
+      return "";
+    }
+    if (type === "end") {
+      if (fieldDepth === 0) {
+        repaired = true;
+        return "";
+      }
+      fieldDepth -= 1;
+    }
+    return tag;
+  });
+
+  if (!repaired) return buffer;
+  zip.file("word/document.xml", normalizedXml);
+  return zip.generateAsync({ type: "nodebuffer" });
+}
+
+async function extractSpreadsheet(buffer) {
+  const zip = await JSZip.loadAsync(buffer, { checkCRC32: true });
+  const parseXml = async (filePath) => {
+    const file = zip.file(filePath);
+    if (!file) return null;
+    const xml = await file.async("string");
+    return new JSDOM(xml, { contentType: "text/xml" }).window.document;
+  };
+  const workbookXml = await parseXml("xl/workbook.xml");
+  const relsXml = await parseXml("xl/_rels/workbook.xml.rels");
+  if (!workbookXml || !relsXml) throw new Error("Arquivo XLSX inválido ou corrompido.");
+
+  const relTargets = new Map(Array.from(relsXml.getElementsByTagName("Relationship"), (rel) => [rel.getAttribute("Id"), rel.getAttribute("Target")]));
+  const sharedXml = await parseXml("xl/sharedStrings.xml");
+  const sharedStrings = sharedXml
+    ? Array.from(sharedXml.getElementsByTagName("si"), (item) => Array.from(item.getElementsByTagName("t"), (node) => node.textContent || "").join(""))
+    : [];
+  const sheetEntries = Array.from(workbookXml.getElementsByTagName("sheet"));
+  const worksheets = sheetEntries.slice(0, 30);
+  const textSections = [];
+  const htmlSections = [];
+  let remainingCells = 20000;
+  let truncated = sheetEntries.length > worksheets.length;
+
+  for (const sheet of worksheets) {
+    const relationId = sheet.getAttribute("r:id");
+    let target = relTargets.get(relationId);
+    if (!target) continue;
+    const sheetPath = target.startsWith("/") ? target.slice(1) : `xl/${target.replace(/^\.\//, "")}`;
+    const sheetXml = await parseXml(path.posix.normalize(sheetPath));
+    if (!sheetXml) continue;
+    const rows = [];
+    const rowNodes = Array.from(sheetXml.getElementsByTagName("row"));
+    if (rowNodes.length > 500) truncated = true;
+    for (const rowNode of rowNodes.slice(0, 500)) {
+      if (remainingCells <= 0) { truncated = true; break; }
+      const cells = Array.from(rowNode.getElementsByTagName("c")).slice(0, 100);
+      if (rowNode.getElementsByTagName("c").length > 100) truncated = true;
+      const values = [];
+      for (const cell of cells) {
+        if (remainingCells <= 0) { truncated = true; break; }
+        remainingCells -= 1;
+        const ref = cell.getAttribute("r") || "A1";
+        const colLetters = ref.match(/^[A-Z]+/i)?.[0]?.toUpperCase() || "A";
+        const colIndex = Array.from(colLetters).reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+        if (colIndex >= 100) { truncated = true; continue; }
+        const valueNode = cell.getElementsByTagName("v")[0];
+        const inlineText = Array.from(cell.getElementsByTagName("t"), (node) => node.textContent || "").join("");
+        const raw = valueNode?.textContent || "";
+        const value = cell.getAttribute("t") === "s" ? (sharedStrings[Number(raw)] || "") : cell.getAttribute("t") === "inlineStr" ? inlineText : raw;
+        values[colIndex] = value;
+      }
+      if (values.some(Boolean)) rows.push(values);
+    }
+    const name = sheet.getAttribute("name") || "Planilha";
+    textSections.push([name, ...rows.map((row) => row.map((value) => value || "").join(" | "))].join("\n"));
+    const headerIndex = spreadsheetHeaderIndex(rows);
+    const headerRow = rows[headerIndex] || [];
+    const preambleRows = rows.slice(0, headerIndex).map((row) => row.filter(Boolean).join(" | ")).filter(Boolean);
+    const bodyRows = rows.filter((_, index) => index !== headerIndex && index >= headerIndex);
+    const preambleHtml = preambleRows.map((line) => `<p>${escapeHtml(line)}</p>`).join("");
+    htmlSections.push(`<section><h2>${escapeHtml(name)}</h2>${preambleHtml ? `<div class="sheet-preamble">${preambleHtml}</div>` : ""}<div class="spreadsheet-scroll"><table><thead><tr>${Array.from({ length: Math.max(1, headerRow.length) }, (_, index) => `<th>${escapeHtml(headerRow[index] || "")}</th>`).join("")}</tr></thead><tbody>${bodyRows.map((row) => `<tr>${Array.from({ length: Math.max(1, row.length) }, (_, index) => `<td>${escapeHtml(row[index] || "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div></section>`);
+  }
+
+  const note = truncated ? "\n[Prévia limitada: a planilha contém mais dados do que os exibidos.]" : "";
+  return {
+    text: `${textSections.join("\n\n")}${note}`,
+    html: `${htmlSections.join("")}${truncated ? `<p>${escapeHtml(note.trim())}</p>` : ""}`,
+  };
 }
 
 function categoryFor(code) {
@@ -213,9 +332,10 @@ async function extractAndProcessContent(filePath) {
         rawText = data.text;
         rawHtml = rawText.split(/\n\s*\n/).map(p => `<p>${escapeHtml(p.replace(/\r?\n/g, ' ').trim())}</p>`).join('');
     } else if (extension === ".docx") {
+        const mammothBuffer = await repairDocxFieldMarkers(buffer);
         const [textResult, htmlResult] = await Promise.all([
-            mammoth.extractRawText({ buffer }),
-            mammoth.convertToHtml({ buffer,
+            mammoth.extractRawText({ buffer: mammothBuffer }),
+            mammoth.convertToHtml({ buffer: mammothBuffer,
                 styleMap: [
                     "p[style-name^='Header'] => !", 
                     "p[style-name^='Footer'] => !",
@@ -225,6 +345,10 @@ async function extractAndProcessContent(filePath) {
         ]);
         rawText = textResult.value;
         rawHtml = htmlResult.value;
+    } else if (extension === ".xlsx") {
+        const extracted = await extractSpreadsheet(buffer);
+        rawText = extracted.text;
+        rawHtml = extracted.html;
     } else {
         throw new Error('Unsupported file type');
     }

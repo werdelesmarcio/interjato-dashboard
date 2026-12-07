@@ -143,6 +143,7 @@ export async function getUsers() {
             role: true,
             authProvider: true,
             mfaEnabled: true,
+            accessGroups: { select: { group: { select: { id: true, name: true } } } },
         }
     });
 }
@@ -157,6 +158,7 @@ export async function getUserById(id) {
             role: true,
             authProvider: true,
             mfaEnabled: true,
+            accessGroups: { select: { group: { select: { id: true, name: true } } } },
         }
     });
 }
@@ -263,7 +265,20 @@ export async function updateOwnProfile(id, { name, username, currentPassword, ne
     return { user: safeUser, token: createToken(updatedUser) };
 }
 
-export async function addUser({ username, password, name, role }) {
+async function validateAccessGroupIds(groupIds) {
+    if (groupIds === undefined) return undefined;
+    if (!Array.isArray(groupIds) || groupIds.some((id) => !Number.isInteger(Number(id)) || Number(id) < 1)) {
+        throw new Error('A lista de grupos de acesso é inválida.');
+    }
+    const normalizedIds = [...new Set(groupIds.map(Number))];
+    if (normalizedIds.length) {
+        const count = await prisma.accessGroup.count({ where: { id: { in: normalizedIds } } });
+        if (count !== normalizedIds.length) throw new Error('Um ou mais grupos de acesso não existem.');
+    }
+    return normalizedIds;
+}
+
+export async function addUser({ username, password, name, role, groupIds }) {
     if (!username || username.trim().length < 3) {
         throw new Error('O nome de usuário deve ter no mínimo 3 caracteres.');
     }
@@ -277,6 +292,7 @@ export async function addUser({ username, password, name, role }) {
         throw new Error('Este nome de usuário já está cadastrado.');
     }
 
+    const normalizedGroupIds = await validateAccessGroupIds(groupIds);
     const passwordHash = await bcrypt.hash(password, 10);
     const newUser = await prisma.user.create({
         data: {
@@ -284,6 +300,14 @@ export async function addUser({ username, password, name, role }) {
             passwordHash,
             name,
             role: role || 'user',
+            ...(normalizedGroupIds !== undefined ? {
+                accessGroups: {
+                    create: normalizedGroupIds.map((groupId) => ({ group: { connect: { id: groupId } } })),
+                },
+            } : {}),
+        },
+        include: {
+            accessGroups: { select: { group: { select: { id: true, name: true } } } },
         }
     });
 
@@ -292,7 +316,7 @@ export async function addUser({ username, password, name, role }) {
     return user;
 }
 
-export async function updateUser(id, { name, username, role }) {
+export async function updateUser(id, { name, username, role, groupIds }) {
     try {
         const existingUser = await prisma.user.findUnique({ where: { id } });
         if (!existingUser) {
@@ -307,19 +331,33 @@ export async function updateUser(id, { name, username, role }) {
             }
         }
 
+        const normalizedGroupIds = await validateAccessGroupIds(groupIds);
+
         const updatedUser = await prisma.user.update({
             where: { id },
             data: {
                 name: name?.trim() || undefined,
                 username: trimmedUsername || undefined,
                 role: role || undefined,
+                ...(normalizedGroupIds !== undefined ? {
+                    accessGroups: {
+                        deleteMany: {},
+                        create: normalizedGroupIds.map((groupId) => ({ group: { connect: { id: groupId } } })),
+                    },
+                } : {}),
+            },
+            include: {
+                accessGroups: { select: { group: { select: { id: true, name: true } } } },
             }
         });
 
         // eslint-disable-next-line no-unused-vars
         const { passwordHash: _, mfaSecret: __, ...safeUser } = updatedUser;
         return { user: safeUser };
-    } catch {
+    } catch (error) {
+        if (error.message === 'A lista de grupos de acesso é inválida.' || error.message === 'Um ou mais grupos de acesso não existem.') {
+            return { error: error.message, status: 400 };
+        }
         return { error: 'Erro ao atualizar usuário.', status: 500 };
     }
 }

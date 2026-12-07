@@ -20,14 +20,15 @@ function validatePasswordStrength(password) {
   return null;
 }
 
-function EditUserForm({ user, onSave, onCancel }) {
+function EditUserForm({ user, groups, onSave, onCancel }) {
   const [name, setName] = useState(user.name);
   const [username, setUsername] = useState(user.username);
   const [role, setRole] = useState(user.role);
+  const [groupIds, setGroupIds] = useState((user.accessGroups || []).map((membership) => membership.group.id));
 
   const handleSave = (e) => {
     e.preventDefault();
-    onSave(user.id, { name, username, role });
+    onSave(user.id, { name, username, role, groupIds });
   };
 
   return (
@@ -50,8 +51,24 @@ function EditUserForm({ user, onSave, onCancel }) {
               <option value="admin">Administrador</option>
               <option value="auditor">Auditor</option>
               <option value="operador">Operador</option>
+              <option value="leitor">Leitor (Active Directory)</option>
             </select>
           </div>
+          <fieldset className="access-group-picker">
+            <legend>Grupos de acesso a documentos</legend>
+            {groups.length === 0 ? <small>Nenhum grupo cadastrado.</small> : groups.map((group) => (
+              <label key={group.id}>
+                <input
+                  type="checkbox"
+                  checked={groupIds.includes(group.id)}
+                  onChange={() => setGroupIds((current) => current.includes(group.id)
+                    ? current.filter((id) => id !== group.id)
+                    : [...current, group.id])}
+                />
+                {group.name}
+              </label>
+            ))}
+          </fieldset>
           <div style={{display: 'flex', gap: '1rem', justifyContent: 'flex-end', marginTop: '1.5rem'}}>
             <button type="button" onClick={onCancel} className="cancel-button">
               <X size={16} />
@@ -73,24 +90,34 @@ export default function Users() {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState('');
   const [editingUser, setEditingUser] = useState(null);
+  const [groups, setGroups] = useState([]);
+  const [newGroupName, setNewGroupName] = useState('');
 
   const [newUserName, setNewUserName] = useState('');
   const [newUserUsername, setNewUserUsername] = useState('');
   const [newUserPassword, setNewUserPassword] = useState('');
   const [newUserRole, setNewUserRole] = useState('user');
+  const [newUserGroupIds, setNewUserGroupIds] = useState([]);
 
   useEffect(() => {
     const fetchUsers = async () => {
       try {
-        const response = await fetch('/api/users');
-        if (!response.ok) {
-          if (response.status === 401 || response.status === 403) {
-            throw new Error('Sua sessão expirou ou não tem permissão de administrador. Faça login novamente.');
+        const [usersResponse, groupsResponse] = await Promise.all([
+          fetch('/api/users'),
+          fetch('/api/access-groups'),
+        ]);
+        if (!usersResponse.ok || !groupsResponse.ok) {
+          const failedEndpoint = !usersResponse.ok
+            ? `/api/users (HTTP ${usersResponse.status})`
+            : `/api/access-groups (HTTP ${groupsResponse.status})`;
+          if ([usersResponse.status, groupsResponse.status].some((status) => status === 401 || status === 403)) {
+            throw new Error(`A sessão expirou ou não há permissão de administrador. Verifique ${failedEndpoint} e entre novamente.`);
           }
-          throw new Error(`Falha ao carregar usuários (HTTP ${response.status}).`);
+          throw new Error(`Falha ao carregar dados em ${failedEndpoint}. Reinicie a API e confirme que a migração do banco foi aplicada.`);
         }
-        const data = await response.json();
-        setUsers(data);
+        const [usersData, groupsData] = await Promise.all([usersResponse.json(), groupsResponse.json()]);
+        setUsers(usersData);
+        setGroups(groupsData);
       } catch (err) {
         setError(err instanceof TypeError
           ? 'Não foi possível conectar à API. Verifique se o servidor está em execução.'
@@ -118,7 +145,7 @@ export default function Users() {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ name: newUserName, username: newUserUsername, password: newUserPassword, role: newUserRole }),
+        body: JSON.stringify({ name: newUserName, username: newUserUsername, password: newUserPassword, role: newUserRole, groupIds: newUserGroupIds }),
       });
       const data = await response.json();
       if (!response.ok) {
@@ -129,7 +156,42 @@ export default function Users() {
       setNewUserUsername('');
       setNewUserPassword('');
       setNewUserRole('user');
+      setNewUserGroupIds([]);
       alert('Usuário adicionado com sucesso!');
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
+  const handleCreateGroup = async (e) => {
+    e.preventDefault();
+    try {
+      const response = await fetch('/api/access-groups', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newGroupName }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || 'Falha ao criar grupo.');
+      setGroups((current) => [...current, data].sort((a, b) => a.name.localeCompare(b.name)));
+      setNewGroupName('');
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
+  const handleDeleteGroup = async (group) => {
+    if (!confirm(`Excluir o grupo "${group.name}"? Os usuários deixarão de pertencer a ele.`)) return;
+    try {
+      const response = await fetch(`/api/access-groups/${group.id}`, { method: 'DELETE' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || 'Falha ao excluir grupo.');
+      setGroups((current) => current.filter((item) => item.id !== group.id));
+      setUsers((current) => current.map((user) => ({
+        ...user,
+        accessGroups: (user.accessGroups || []).filter((membership) => membership.group.id !== group.id),
+      })));
+      setNewUserGroupIds((current) => current.filter((id) => id !== group.id));
     } catch (err) {
       alert(err.message);
     }
@@ -180,7 +242,27 @@ export default function Users() {
 
   return (
     <div style={{padding: '0.25rem 0'}}>
-      {editingUser && <EditUserForm user={editingUser} onSave={handleUpdateUser} onCancel={() => setEditingUser(null)} />}
+      {editingUser && <EditUserForm user={editingUser} groups={groups} onSave={handleUpdateUser} onCancel={() => setEditingUser(null)} />}
+
+      <div className="users-form-panel" style={{ background: "#121821", border: "1px solid #1E2836", borderRadius: 1, padding: "20px", marginBottom: '1rem' }}>
+        <h3 style={{fontSize: 16, fontWeight: 600, margin: '0 0 0.5rem', color: '#E7ECF2'}}>Grupos de acesso a documentos</h3>
+        <p style={{fontSize: 12, color: '#8FA0B3', margin: '0 0 1rem'}}>Associe usuários e documentos aos grupos que podem consultá-los.</p>
+        <form onSubmit={handleCreateGroup} style={{display: 'flex', gap: 8, maxWidth: 520, marginBottom: 12}}>
+          <input aria-label="Nome do novo grupo" value={newGroupName} onChange={(e) => setNewGroupName(e.target.value)} placeholder="Ex.: Diretoria" minLength={2} maxLength={60} required />
+          <button type="submit" className="add-user-button">Criar grupo</button>
+        </form>
+        {groups.length === 0 ? <div style={{fontSize: 12, color: '#56667A'}}>Nenhum grupo cadastrado.</div> : (
+          <div style={{display: 'flex', flexWrap: 'wrap', gap: 8}}>
+            {groups.map((group) => (
+              <div key={group.id} style={{display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px', background: '#0A0E13', border: '1px solid #33445A', borderRadius: 1}}>
+                <span style={{fontSize: 12, color: '#E7ECF2'}}>{group.name}</span>
+                <small style={{fontSize: 10, color: '#8FA0B3'}}>{group._count?.users || 0} usuários · {group._count?.documents || 0} documentos</small>
+                <button type="button" onClick={() => handleDeleteGroup(group)} className="action-button delete-button" aria-label={`Excluir grupo ${group.name}`}><Trash2 size={13} /></button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       <div className="users-form-panel" style={{ background: "#121821", border: "1px solid #1E2836", borderRadius: 1, padding: "20px", marginBottom: '2rem' }}>
         <h3 style={{fontSize: 16, fontWeight: 600, margin: '0 0 1.5rem', color: '#E7ECF2'}}>Adicionar Novo Usuário</h3>
@@ -207,6 +289,23 @@ export default function Users() {
               <option value="leitor">Leitor (Active Directory)</option>
             </select>
           </div>
+          {groups.length > 0 && (
+            <fieldset className="access-group-picker">
+              <legend>Grupos de acesso</legend>
+              {groups.map((group) => (
+                <label key={group.id}>
+                  <input
+                    type="checkbox"
+                    checked={newUserGroupIds.includes(group.id)}
+                    onChange={() => setNewUserGroupIds((current) => current.includes(group.id)
+                      ? current.filter((id) => id !== group.id)
+                      : [...current, group.id])}
+                  />
+                  {group.name}
+                </label>
+              ))}
+            </fieldset>
+          )}
           <button type="submit" className="add-user-button users-add-button">
             <UserPlus size={16} />
             Adicionar
@@ -222,6 +321,7 @@ export default function Users() {
               <th className='table-header'>Nome</th>
               <th className='table-header'>Usuário</th>
               <th className='table-header'>Função</th>
+              <th className='table-header'>Grupos de acesso</th>
               <th className='table-header'>Ações</th>
             </tr>
           </thead>
@@ -232,6 +332,7 @@ export default function Users() {
                 <td className='table-cell'>{user.name}</td>
                 <td className='table-cell'>{user.username}</td>
                 <td className='table-cell'>{user.role === 'admin' ? 'Administrador' : user.role === 'auditor' ? 'Auditor' : (user.role === 'operador' || user.role === 'operator') ? 'Operador' : user.role === 'leitor' ? 'Leitor' : 'Usuário'}</td>
+                <td className='table-cell'>{(user.accessGroups || []).map((membership) => membership.group.name).join(', ') || '—'}</td>
                 <td className='table-cell'>
                   <div style={{display: 'flex', gap: '0.5rem'}}>
                     <button onClick={() => setEditingUser(user)} className="action-button edit-button"><Edit size={14}/></button>
@@ -247,6 +348,12 @@ export default function Users() {
       <style>{`
         .input-group label { display: block; font-size: 12px; color: #8FA0B3; margin-bottom: 6px; }
         .input-group input, .input-group select { width: 100%; background: #0A0E13; border: 1px solid #33445A; border-radius: 1px; padding: 10px 12px; color: #E7ECF2; font-size: 13.5px; outline: none; box-sizing: border-box; }
+        .users-form-panel > form input:not([type="checkbox"]) { flex: 1; min-width: 0; background: #0A0E13; border: 1px solid #33445A; border-radius: 1px; padding: 10px 12px; color: #E7ECF2; }
+        .access-group-picker { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 0; padding: 10px 12px; border: 1px solid #33445A; border-radius: 1px; color: #8FA0B3; }
+        .access-group-picker legend { padding: 0 5px; font-size: 11px; }
+        .access-group-picker label { display: inline-flex; align-items: center; gap: 6px; color: #E7ECF2; font-size: 12px; cursor: pointer; }
+        .access-group-picker input { width: auto; accent-color: #FF8F3D; }
+        .access-group-picker small { font-size: 11px; }
         .add-user-button { background: #2FD9A8; color: #1A2633; border: none; border-radius: 1px; padding: 10px 16px; font-size: 13px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; align-self: end; }
         .cancel-button { background: #33445A; color: #E7ECF2; border: none; border-radius: 1px; padding: 10px 16px; font-size: 13px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; }
         .table-header { padding: 12px 16px; text-align: left; font-size: 11px; color: #8FA0B3; text-transform: uppercase; letter-spacing: 0.08em; border-bottom: 1px solid #1E2836; }
