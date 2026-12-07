@@ -4,6 +4,7 @@
  * Uso: node init-admin.js
  */
 
+import 'dotenv/config';
 import { PrismaClient } from "@prisma/client";
 import bcrypt from "bcrypt";
 
@@ -24,13 +25,18 @@ async function main() {
     return;
   }
 
-  console.log("📝 Criando usuário admin padrão...");
+  const initialPassword = process.env.ADMIN_PASSWORD;
+  if (!initialPassword || initialPassword.length < 12) {
+    throw new Error("Defina ADMIN_PASSWORD no ambiente com pelo menos 12 caracteres para criar o administrador.");
+  }
+
+  console.log("📝 Criando usuário administrador...");
 
   // Criar hash da senha
-  const passwordHash = await bcrypt.hash("admin123", 10);
+  const passwordHash = await bcrypt.hash(initialPassword, 10);
 
   // Criar usuário admin
-  const admin = await prisma.user.create({
+  await prisma.user.create({
     data: {
       username: "admin",
       passwordHash: passwordHash,
@@ -41,9 +47,9 @@ async function main() {
 
   console.log("✅ Usuário admin criado com sucesso!");
   console.log("");
-  console.log("📋 Credenciais de Acesso:");
+  console.log("📋 Usuário de acesso:");
   console.log("   Usuário: admin");
-  console.log("   Senha: admin123");
+  console.log("   Senha: definida por ADMIN_PASSWORD");
   console.log("");
   console.log("⚠️  IMPORTANTE:");
   console.log(

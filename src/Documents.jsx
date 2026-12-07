@@ -1,15 +1,20 @@
-import { useState, useMemo, useContext } from "react";
-import { Search, CheckCircle2, FileText, Flame, Zap, HeartPulse, WifiOff, Activity, Radar, Gauge } from "lucide-react";
-import { DashboardContext } from './Dashboard';
+import { useState, useMemo, useContext, useEffect, useCallback } from "react";
+import { Search, CheckCircle2, FileText, Flame, Zap, HeartPulse, WifiOff, Activity, Radar, Gauge, ListChecks, Database, ScrollText, RefreshCw, Upload, X } from "lucide-react";
+import { DashboardContext } from './DashboardContext';
 
 // Ícones e funções utilitárias necessárias para este componente
-const ICONS = { Flame, Zap, HeartPulse, WifiOff, Activity, Radar, Gauge, FileText };
+const ICONS = { Flame, Zap, HeartPulse, WifiOff, Activity, Radar, Gauge, FileText, ListChecks, Database, ScrollText };
 
 const CATEGORY_ACCENT = {
   "Continuidade": "#FF8F3D", "Capacidade": "#4FA3FF", "Instrução de Trabalho": "#B892FF",
   "Política": "#FF5D5D", "Procedimento": "#cb1414", "Declaração de Aplicabilidade": "#2FD9A8",
   "Registros": "#F472B6",
 };
+
+const CATEGORY_ORDER = [
+  "Continuidade", "Capacidade", "Instrução de Trabalho", "Política",
+  "Procedimento", "Declaração de Aplicabilidade", "Registros", "Manual",
+];
 
 const getAccent = (category) => CATEGORY_ACCENT[category] || "#8FA0B3";
 const parseDate = (dateStr) => {
@@ -39,26 +44,17 @@ const getDocumentStatus = (doc) => {
     };
   }
 
-  // Se foi resolvida a NC ou auditor viu e aprovou
-  if (doc.auditorViewedAt) {
+  // Se está aguardando revisão operacional
+  if (doc.needsReview) {
     return {
-      label: "Aprovado para a ISO",
-      color: "#2FD9A8",
-      borderColor: "#2FD9A8"
-    };
-  }
-
-  // Se está aguardando vistas do auditor
-  if (doc.approvedBy !== "Não identificado" && !doc.auditorViewedAt) {
-    return {
-      label: "Aguardando Vistas do Auditor",
-      color: "#4FA3FF",
-      borderColor: "#4FA3FF"
+      label: "Aguardando revisão",
+      color: "#FF8F3D",
+      borderColor: "#1E2836"
     };
   }
 
   // Se está aguardando aprovação do usuário
-  if (doc.needsReview === false && doc.approvedBy === "Não identificado") {
+  if (doc.approvedBy === "Não identificado") {
     return {
       label: "Aguardando Aprovação",
       color: "#FFC24D",
@@ -66,18 +62,199 @@ const getDocumentStatus = (doc) => {
     };
   }
 
-  // Se está aguardando revisão do operador
+  // Se está aguardando vistas do auditor
+  if (!doc.auditorViewedAt) {
+    return {
+      label: "Aguardando Vistas do Auditor",
+      color: "#4FA3FF",
+      borderColor: "#4FA3FF"
+    };
+  }
+
+  // Se foi visto e aprovado pelo auditor
   return {
-    label: "Aguardando revisão",
-    color: "#FF8F3D",
-    borderColor: "#1E2836"
+    label: "Aprovado para a ISO",
+    color: "#2FD9A8",
+    borderColor: "#2FD9A8"
   };
 };
 
+const UPLOAD_FOLDERS = [
+  { value: "ITs", label: "ITs — Instruções de Trabalho" },
+  { value: "PGs", label: "PGs — Procedimentos" },
+  { value: "PLs", label: "PLs — Planos de Continuidade" },
+  { value: "POLs", label: "POLs — Políticas" },
+  { value: "REGs", label: "REGs — Registros" },
+  { value: "MSGSI, SoA", label: "MSGSI, SoA — Manual e SoA" },
+];
+
+const inferUploadFolder = (fileName) => {
+  const upper = fileName.toUpperCase();
+  const code = upper.match(/\b(POL|PL|PG|IT|REG)[\s_-]?\d{2,}\b/)?.[1];
+  if (code) {
+    return {
+      IT: "ITs",
+      PG: "PGs",
+      PL: "PLs",
+      POL: "POLs",
+      REG: "REGs",
+    }[code];
+  }
+  if (/\b(MSGSI|SOA)\b/.test(upper)) return "MSGSI, SoA";
+  return null;
+};
+
 export default function Documents() {
-  const { documents, user, setSelected, handleAuditorView, toggleRead, setNcDocument } = useContext(DashboardContext);
+  const { documents, user, setSelected, markDocumentViewedByAuditor, toggleRead, setNcDocument, refreshAllData, setHeaderActions } = useContext(DashboardContext);
   const [query, setQuery] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("Todos");
+  const [isReimporting, setIsReimporting] = useState(false);
+  const [showUploadModal, setShowUploadModal] = useState(false);
+  const [uploadQueue, setUploadQueue] = useState([]);
+  const [isUploading, setIsUploading] = useState(false);
+
+  const availableCategories = useMemo(() => {
+    const existingCategories = new Set((documents || []).map((doc) => doc.category).filter(Boolean));
+    const ordered = CATEGORY_ORDER.filter((category) => existingCategories.has(category));
+    const additional = [...existingCategories]
+      .filter((category) => !CATEGORY_ORDER.includes(category))
+      .sort((a, b) => a.localeCompare(b));
+    return ["Todos", ...ordered, ...additional];
+  }, [documents]);
+
+  useEffect(() => {
+    if (!availableCategories.includes(categoryFilter)) setCategoryFilter("Todos");
+  }, [availableCategories, categoryFilter]);
+
+  const handleSelectFiles = (fileList) => {
+    const selected = Array.from(fileList || []).filter((f) => /\.(pdf|docx)$/i.test(f.name));
+    const items = selected.map((file) => {
+      const folder = inferUploadFolder(file.name);
+      const targetSource = folder ? `${folder}/${file.name}` : "";
+      const willReplace = (documents || []).some(
+        (d) => d.sourceFile === targetSource || d.sourceFile === `${folder}\\${file.name}`
+      );
+      return {
+        file,
+        folder,
+        willReplace,
+        status: folder ? "pending" : "error",
+        message: folder ? "" : "Tipo não identificado. O nome precisa conter o código do documento (IT, PG, PL, POL, REG, MSGSI ou SoA).",
+      };
+    });
+    setUploadQueue(items);
+  };
+
+  const handleUploadSubmit = async (e) => {
+    e.preventDefault();
+    if (uploadQueue.length === 0 || isUploading || uploadQueue.some((item) => !item.folder)) return;
+    setIsUploading(true);
+
+    let anySuccess = false;
+    for (let i = 0; i < uploadQueue.length; i++) {
+      const item = uploadQueue[i];
+      setUploadQueue((prev) =>
+        prev.map((entry, idx) => (idx === i ? { ...entry, status: "uploading", message: "Enviando..." } : entry))
+      );
+
+      try {
+        const response = await fetch("/api/documents/upload", {
+          method: "POST",
+          headers: {
+            "X-Target-Folder": item.folder,
+            "X-File-Name": encodeURIComponent(item.file.name),
+            "Content-Type": item.file.type || "application/octet-stream",
+          },
+          body: item.file,
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(data.message || "Falha ao enviar arquivo.");
+        }
+        anySuccess = true;
+        setUploadQueue((prev) =>
+          prev.map((entry, idx) =>
+            idx === i
+              ? {
+                  ...entry,
+                  status: "done",
+                  message: data.replaced ? "Substituído com sucesso" : "Adicionado com sucesso",
+                }
+              : entry
+          )
+        );
+      } catch (err) {
+        setUploadQueue((prev) =>
+          prev.map((entry, idx) => (idx === i ? { ...entry, status: "error", message: err.message } : entry))
+        );
+      }
+    }
+
+    if (anySuccess) {
+      await refreshAllData();
+    }
+    setIsUploading(false);
+  };
+
+  const openUploadModal = useCallback(() => {
+    setUploadQueue([]);
+    setShowUploadModal(true);
+  }, []);
+
+  const handleReimport = useCallback(async () => {
+    setIsReimporting(true);
+    try {
+      const response = await fetch('/api/reimport', { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || 'Erro ao reimportar documentos.');
+      await refreshAllData();
+      alert(`✓ Catálogo reimportado (${data.documents?.length || 0} documentos).`);
+    } catch (error) {
+      alert(`Erro: ${error.message}`);
+    } finally {
+      setIsReimporting(false);
+    }
+  }, [refreshAllData]);
+
+  useEffect(() => {
+    if (user?.role !== 'admin') {
+      setHeaderActions(null);
+      return undefined;
+    }
+
+    setHeaderActions(
+      <div className="sgi-page-header-actions" style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap', flex: '0 1 auto', minWidth: 0 }}>
+        <button
+          onClick={openUploadModal}
+          style={{
+            display: 'flex', alignItems: 'center', gap: 6,
+            background: '#FF8F3D', border: 'none', color: '#1A1006',
+            borderRadius: 1, padding: '8px 14px', fontSize: 12, fontWeight: 600,
+            cursor: 'pointer', whiteSpace: 'nowrap',
+          }}
+        >
+          <Upload size={14} />
+          <span>Enviar Documentos</span>
+        </button>
+        <button
+          onClick={handleReimport}
+          disabled={isReimporting}
+          style={{
+            display: 'flex', alignItems: 'center', gap: 6,
+            background: '#1B2530', border: '1px solid #33445A', color: '#E7ECF2',
+            borderRadius: 1, padding: '8px 14px', fontSize: 12, fontWeight: 600,
+            cursor: isReimporting ? 'not-allowed' : 'pointer', opacity: isReimporting ? 0.6 : 1,
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <RefreshCw size={14} />
+          <span>{isReimporting ? 'Reimportando...' : 'Reimportar Documentos'}</span>
+        </button>
+      </div>
+    );
+
+    return () => setHeaderActions(null);
+  }, [user?.role, isReimporting, openUploadModal, handleReimport, setHeaderActions]);
 
   const filtered = useMemo(() => {
     // Adiciona uma verificação para garantir que documents não seja nulo ou indefinido
@@ -109,11 +286,6 @@ export default function Documents() {
 
   return (
     <div>
-      <h1 style={{ fontSize: 20, fontWeight: 600, margin: "0 0 6px", letterSpacing: "-0.01em" }}>Documentos do SGI</h1>
-      <p style={{ color: "#8FA0B3", fontSize: 12, margin: "0 0 0.75rem" }}>
-        Navegue e gerencie os documentos e processos do Sistema de Gestão Integrado.
-      </p>
-      
       <div style={{ display: "flex", gap: 10, marginBottom: 20, flexWrap: "wrap", alignItems: "center" }}>
         <div style={{ position: "relative", width: "160px", maxWidth: "100%" }}>
           <Search size={15} color="#56667A" style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)" }} />
@@ -123,12 +295,12 @@ export default function Documents() {
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Buscar..."
             style={{
-              width: "100%", background: "#121821", border: "1px solid #1E2836", borderRadius: 8,
+              width: "100%", background: "#121821", border: "1px solid #1E2836", borderRadius: 1,
               padding: "10px 12px 10px 36px", color: "#E7ECF2", fontSize: 12, outline: "none",
             }}
           />
         </div>
-        {["Todos", "Continuidade", "Instrução de Trabalho", "Política", "Procedimento", "Declaração de Aplicabilidade", "Registros", "Manual"].map((c) => (
+        {availableCategories.map((c) => (
           <button
             key={c}
             className="filter-chip light-theme-control"
@@ -137,7 +309,7 @@ export default function Documents() {
               background: categoryFilter === c ? "#1B2530" : "transparent",
               border: `1px solid ${categoryFilter === c ? "#33445A" : "#1E2836"}`,
               color: categoryFilter === c ? "#E7ECF2" : "#8FA0B3",
-              borderRadius: 20, padding: "8px 16px", fontSize: 11, cursor: "pointer", fontWeight: 500,
+              borderRadius: 1, padding: "8px 16px", fontSize: 11, cursor: "pointer", fontWeight: 500,
             }}
           >
             {c}
@@ -152,7 +324,7 @@ export default function Documents() {
             <h3 className="mono" style={{ fontSize: 13, color: '#8FA0B3', letterSpacing: '0.08em', marginBottom: 14, paddingBottom: 10, borderBottom: '1px solid #1E2836' }}>
               {category}
             </h3>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))", gap: 12 }}>
               {plans.map((plan) => {
                 const Icon = ICONS[plan.icon] || FileText;
                 const status = reviewStatus(plan.date);
@@ -165,12 +337,12 @@ export default function Documents() {
                     style={{
                       background: "#121821", 
                       border: `2px solid ${getDocumentStatus(plan).borderColor}`, 
-                      borderRadius: 10,
+                      borderRadius: 1,
                       padding: "16px", cursor: "pointer", transition: "all 0.12s ease", display: "flex", flexDirection: "column", gap: 12,
                     }}
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
-                      <div style={{ width: 34, height: 34, borderRadius: 8, background: `${accent}1F`, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                      <div style={{ width: 34, height: 34, borderRadius: 1, background: `${accent}1F`, display: "flex", alignItems: "center", justifyContent: "center" }}>
                         <Icon size={17} color={accent} />
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -181,18 +353,18 @@ export default function Documents() {
                     <div>
                       <div className="mono" style={{ fontSize: 11, color: accent, marginBottom: 4, fontWeight: 600 }}>{plan.id} · REV {plan.rev}</div>
                       <div className="plan-title" style={{ fontSize: 14.5, fontWeight: 600, lineHeight: 1.3, color: "#E7ECF2" }}>{plan.title}</div>
-                      {plan.auditorViewedAt ? (
-                        <div className="plan-needs-review" style={{ marginTop: 8, color: "#2FD9A8", fontSize: 11.5, lineHeight: 1.35 }}>
-                          Este documento foi aprovado pelo Auditor
-                        </div>
-                      ) : plan.needsReview ? (
+                      {plan.needsReview ? (
                         <div className="plan-needs-review" style={{ marginTop: 8, color: "#FFC24D", fontSize: 11.5, lineHeight: 1.35 }}>
                           Documento alterado. Este arquivo precisa ser revisado.
+                        </div>
+                      ) : plan.auditorViewedAt ? (
+                        <div className="plan-needs-review" style={{ marginTop: 8, color: "#2FD9A8", fontSize: 11.5, lineHeight: 1.35 }}>
+                          Este documento foi aprovado pelo Auditor
                         </div>
                       ) : null}
                     </div>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                      <span className="plan-category" style={{ fontSize: 9.5, padding: "2px 6px", borderRadius: 8, background: `${accent}1F`, color: accent }}>
+                      <span className="plan-category" style={{ fontSize: 9.5, padding: "2px 6px", borderRadius: 1, background: `${accent}1F`, color: accent }}>
                         {plan.category}
                       </span>
                     </div>
@@ -218,30 +390,37 @@ export default function Documents() {
                         </button>
                       )}
                     </div>
-                    {user.role === 'auditor' && (
-                      <div style={{ display: "flex", gap: 8, marginTop: 10, paddingTop: 10, borderTop: "1px solid #1E2836" }}>
-                        <button
-                          onClick={(e) => handleAuditorView(plan.id, plan.title, e)}
-                          className="filter-chip light-theme-control"
-                          style={{
-                            flex: 1, background: "#1B2530", border: "1px solid #33445A", color: "#2FD9A8",
-                            borderRadius: 6, padding: "6px 10px", fontSize: 11, cursor: "pointer", fontWeight: 600,
-                          }}
-                        >
-                          Visualizado pelo Auditor
-                        </button>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); setNcDocument(plan); }}
-                          className="filter-chip light-theme-control"
-                          style={{
-                            flex: 1, background: "rgba(255,93,93,0.1)", border: "1px solid rgba(255,93,93,0.3)", color: "#FF5D5D",
-                            borderRadius: 6, padding: "6px 10px", fontSize: 11, cursor: "pointer", fontWeight: 600,
-                          }}
-                        >
-                          Registrar Não-Conformidade
-                        </button>
-                      </div>
-                    )}
+                    {(user.role === 'auditor' || user.role === 'admin') && (() => {
+                      const canAuditorView = !plan.needsReview && plan.approvedBy !== "Não identificado" && !plan.auditorViewedAt && !(plan.hasNonConformity && !plan.nonConformityResolvedAt);
+                      return (
+                        <div style={{ display: "flex", gap: 8, marginTop: 10, paddingTop: 10, borderTop: "1px solid #1E2836" }}>
+                          <button
+                            onClick={(e) => canAuditorView ? markDocumentViewedByAuditor(plan.id, e) : e.stopPropagation()}
+                            disabled={!canAuditorView}
+                            className="filter-chip light-theme-control"
+                            style={{
+                              flex: 1, background: "#1B2530", border: "1px solid #33445A",
+                              color: canAuditorView ? "#2FD9A8" : "#56667A",
+                              borderRadius: 1, padding: "6px 10px", fontSize: 11,
+                              cursor: canAuditorView ? "pointer" : "not-allowed",
+                              fontWeight: 600, opacity: canAuditorView ? 1 : 0.6,
+                            }}
+                          >
+                            {plan.auditorViewedAt ? "Já visto pelo Auditor" : "Visualizado pelo Auditor"}
+                          </button>
+                          <button
+                            onClick={(e) => { e.stopPropagation(); setNcDocument(plan); }}
+                            className="filter-chip light-theme-control"
+                            style={{
+                              flex: 1, background: "rgba(255,93,93,0.1)", border: "1px solid rgba(255,93,93,0.3)", color: "#FF5D5D",
+                              borderRadius: 1, padding: "6px 10px", fontSize: 11, cursor: "pointer", fontWeight: 600,
+                            }}
+                          >
+                            Registrar Não-Conformidade
+                          </button>
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}
@@ -254,6 +433,128 @@ export default function Documents() {
           </div>
         )}
       </div>
+
+      {showUploadModal && (
+        <div
+          onClick={() => !isUploading && setShowUploadModal(false)}
+          style={{
+            position: "fixed", inset: 0, background: "rgba(4,6,9,0.82)", zIndex: 1000,
+            display: "flex", alignItems: "center", justifyContent: "center", padding: "1.5rem",
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: "min(680px, 100%)", maxHeight: "85vh", overflowY: "auto",
+              background: "#121821", border: "1px solid #1E2836", borderRadius: 1,
+              padding: "24px", boxShadow: "0 20px 40px rgba(0,0,0,0.55)",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600, color: "#E7ECF2" }}>Enviar ou Atualizar Documentos</h2>
+                <p style={{ margin: "4px 0 0", fontSize: 12, color: "#8FA0B3" }}>
+                  Selecione arquivos PDF ou DOCX (máx. 20 MB cada). Arquivos com o mesmo nome na pasta substituem a versão atual e voltam para revisão.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isUploading}
+                onClick={() => setShowUploadModal(false)}
+                style={{ background: "none", border: "none", color: "#8FA0B3", cursor: "pointer", padding: 4 }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <form onSubmit={handleUploadSubmit}>
+              <label
+                style={{
+                  display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
+                  gap: 8, padding: "20px", borderRadius: 1, border: "1px dashed #33445A",
+                  background: "#0A0E13", color: "#8FA0B3", cursor: isUploading ? "not-allowed" : "pointer",
+                  marginBottom: 16, fontSize: 13, textAlign: "center",
+                }}
+              >
+                <Upload size={20} color="#FF8F3D" />
+                <span>Clique para selecionar um ou mais arquivos (.pdf ou .docx)</span>
+                <input
+                  type="file"
+                  accept=".pdf,.docx"
+                  multiple
+                  disabled={isUploading}
+                  onChange={(e) => handleSelectFiles(e.target.files)}
+                  style={{ display: "none" }}
+                />
+              </label>
+
+              {uploadQueue.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 18 }}>
+                  {uploadQueue.map((item, idx) => (
+                    <div
+                      key={`${item.file.name}-${idx}`}
+                      style={{
+                        background: "#0D1218", border: "1px solid #1E2836", borderRadius: 1,
+                        padding: "10px 12px", display: "flex", flexDirection: "column", gap: 8,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontSize: 13, fontWeight: 600, color: "#E7ECF2", overflow: "hidden", textOverflow: "ellipsis" }}>
+                            {item.file.name}
+                          </div>
+                          <div style={{ fontSize: 11, color: item.willReplace ? "#FFC24D" : "#2FD9A8", marginTop: 2 }}>
+                            {item.willReplace ? "Substituirá arquivo existente nesta pasta" : "Novo arquivo na pasta selecionada"} · {(item.file.size / 1024).toFixed(0)} KB
+                          </div>
+                        </div>
+                        <span style={{ color: item.folder ? "#8FA0B3" : "#FF5D5D", fontSize: 11, textAlign: "right" }}>
+                          Destino: {UPLOAD_FOLDERS.find((folder) => folder.value === item.folder)?.label || "Tipo não identificado"}
+                        </span>
+                      </div>
+                      {item.message && (
+                        <div
+                          style={{
+                            fontSize: 11.5, fontWeight: 600,
+                            color: item.status === "done" ? "#2FD9A8" : item.status === "error" ? "#FF5D5D" : "#4FA3FF",
+                          }}
+                        >
+                          {item.message}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
+                <button
+                  type="button"
+                  disabled={isUploading}
+                  onClick={() => setShowUploadModal(false)}
+                  style={{
+                    background: "#1B2530", border: "1px solid #33445A", color: "#8FA0B3",
+                    borderRadius: 1, padding: "9px 16px", fontSize: 12.5, fontWeight: 600, cursor: "pointer",
+                  }}
+                >
+                  Fechar
+                </button>
+                <button
+                  type="submit"
+                  disabled={isUploading || uploadQueue.length === 0 || uploadQueue.some((item) => !item.folder)}
+                  style={{
+                    background: "#FF8F3D", border: "none", color: "#1A1006",
+                    borderRadius: 1, padding: "9px 18px", fontSize: 12.5, fontWeight: 600,
+                    cursor: isUploading || uploadQueue.length === 0 || uploadQueue.some((item) => !item.folder) ? "not-allowed" : "pointer",
+                    opacity: isUploading || uploadQueue.length === 0 || uploadQueue.some((item) => !item.folder) ? 0.5 : 1,
+                  }}
+                >
+                  {isUploading ? "Enviando..." : `Enviar ${uploadQueue.length || ""} arquivo(s)`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

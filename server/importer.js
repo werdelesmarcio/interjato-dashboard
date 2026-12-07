@@ -9,6 +9,18 @@ import DOMPurify from "dompurify";
 
 const CODE_PATTERN = /\b((?:POL|PL|PG|IT|REG)[-\s]?\d{2,})\b/i;
 
+const domWindow = new JSDOM("").window;
+const purify = DOMPurify(domWindow);
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function categoryFor(code) {
   const upper = (code || "").toUpperCase().replace(/\s+/g, "-");
   if (upper.startsWith("POL-")) return "Política";
@@ -39,18 +51,16 @@ function cleanCasing(str) {
 }
 
 function extractTitle(html, text, filePath, code) {
-    const cleanCode = (code || "").toUpperCase().replace(/\s+/g, "");
+    const cleanCode = (code || "").toUpperCase().replace(/[\s\-_]+/g, "");
     
     // Mapeamento de Overrides para casos excepcionais de formatação complexa ou arquivos externos
     const overrides = {
-      "IT 09": "Elaboração de Relatos de Serviços",
-      "IT_09": "Elaboração de Relatos de Serviços",
-      "PG-19": "Proteção de Dados Pessoais",
-      "REG-16": "Levantamento de Requisitos Legais Aplicáveis",
-      "REG-17": "Plano de Ação para Controle de Riscos",
-      "SoA": "Declaração de Aplicabilidade (SoA)",
+      "IT09": "Elaboração de Relatos de Serviços",
+      "PG19": "Proteção de Dados Pessoais",
+      "REG16": "Levantamento de Requisitos Legais Aplicáveis",
+      "REG17": "Plano de Ação para Controle de Riscos",
       "SOA": "Declaração de Aplicabilidade (SoA)",
-      "POL-02": "Controle de Segurança Física",
+      "POL02": "Controle de Segurança Física",
     };
 
     if (overrides[code]) return overrides[code];
@@ -130,7 +140,7 @@ function extractTitle(html, text, filePath, code) {
 
     // Limpeza final de códigos redundantes, hifens e revisões ao final do título
     title = title
-      .replace(/^[\s\-]*--\s*\d+\s+of\s+\d+\s*--\s*/i, "") // Remove cabeçalhos redundantes de paginação
+      .replace(/^[\s-]*--\s*\d+\s+of\s+\d+\s*--\s*/i, "") // Remove cabeçalhos redundantes de paginação
       .replace(/\s+(?:POL|PL|PG|IT|REG|R)[-_\s]?\d{2,}.*$/i, "") // Remove sufixos como "IT-04", "PG-01", etc.
       .replace(/\s+REV\s+\d+.*$/i, "") // Remove "REV 0", "REV 6"
       .replace(/\s+R\s*\d+\s*$/i, "") // Remove "R_20" residual
@@ -201,7 +211,7 @@ async function extractAndProcessContent(filePath) {
     if (extension === ".pdf") {
         const data = await new PDFParse({ data: buffer }).getText();
         rawText = data.text;
-        rawHtml = rawText.split(/\n\s*\n/).map(p => `<p>${p.replace(/\r?\n/g, ' ').trim()}</p>`).join('');
+        rawHtml = rawText.split(/\n\s*\n/).map(p => `<p>${escapeHtml(p.replace(/\r?\n/g, ' ').trim())}</p>`).join('');
     } else if (extension === ".docx") {
         const [textResult, htmlResult] = await Promise.all([
             mammoth.extractRawText({ buffer }),
@@ -225,15 +235,38 @@ async function extractAndProcessContent(filePath) {
     return { buffer, text: rawText, titleHtml, html: $.html() };
 }
 
+export function extractDocumentId(filePath) {
+    return path.basename(filePath).match(CODE_PATTERN)?.[1]?.toUpperCase() || path.basename(filePath, path.extname(filePath));
+}
+
+export function folderForDocumentId(documentId) {
+    const normalizedId = String(documentId || '').toUpperCase().replace(/[\s_-]+/g, '');
+    const codeMatch = normalizedId.match(/^(POL|PL|PG|IT|REG)\d{2,}/);
+    if (codeMatch) {
+        return {
+            IT: 'ITs',
+            PG: 'PGs',
+            PL: 'PLs',
+            POL: 'POLs',
+            REG: 'REGs',
+        }[codeMatch[1]];
+    }
+    if (normalizedId === 'MSGSI' || normalizedId === 'SOA') return 'MSGSI, SoA';
+    return null;
+}
+
+export async function computeFileHash(filePath) {
+    const buffer = await fs.readFile(filePath);
+    return crypto.createHash("sha256").update(buffer).digest("hex");
+}
+
 export async function importDocument(filePath, documentsRoot) {
     const { buffer, text, titleHtml, html: rawHtml } = await extractAndProcessContent(filePath);
 
     // Sanitize HTML content to prevent XSS
-    const window = new JSDOM('').window;
-    const purify = DOMPurify(window);
     const html = purify.sanitize(rawHtml);
   
-    const id = path.basename(filePath).match(CODE_PATTERN)?.[1]?.toUpperCase() || path.basename(filePath, path.extname(filePath));
+    const id = extractDocumentId(filePath);
     const category = categoryFor(id);
     const title = extractTitle(titleHtml, text, filePath, id);
   const { revisions } = extractRevisionData(text);

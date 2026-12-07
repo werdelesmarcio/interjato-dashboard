@@ -1,7 +1,7 @@
 import { useMemo, useContext } from "react";
 import { PieChart, Pie, Cell, Tooltip, ResponsiveContainer, Legend, BarChart, Bar, XAxis, YAxis } from 'recharts';
 import { FileText, ShieldCheck, TrendingUp, CheckCircle2 } from "lucide-react";
-import { DashboardContext } from './Dashboard'; // Contexto para receber os dados
+import { DashboardContext } from './DashboardContext';
 
 // Funções utilitárias movidas para cá para manter o componente autônomo
 const parseDate = (dateStr) => {
@@ -23,9 +23,9 @@ const reviewStatus = (dateStr) => {
     return { label: "Revisão atrasada", color: "#FF5D5D" };
 };
 
-const CARD_STYLE = { background: "#121821", border: "1px solid #1E2836", borderRadius: 10, padding: "15px" };
+const CARD_STYLE = { background: "#121821", border: "1px solid #1E2836", borderRadius: 1, padding: "15px" };
 const CARD_TITLE_STYLE = { fontSize: 11, color: "#8FA0B3", letterSpacing: "0.08em", marginBottom: 8, textAlign: 'center' };
-const TOOLTIP_STYLE = { background: '#1A2633', border: '1px solid #33445A', borderRadius: '8px' };
+const TOOLTIP_STYLE = { background: '#1A2633', border: '1px solid #33445A', borderRadius: '1px' };
 const CHART_HEIGHT = 220;
 
 const renderCustomizedLabel = ({ cx, cy, midAngle, innerRadius, outerRadius, percent }) => {
@@ -35,7 +35,7 @@ const renderCustomizedLabel = ({ cx, cy, midAngle, innerRadius, outerRadius, per
     if (percent < 0.05) return null;
     return (
         <text x={x} y={y} fill="white" textAnchor="middle" dominantBaseline="central" fontSize={12} fontWeight={600} fontFamily="'Oxanium', sans-serif">
-            {`%${(percent * 100).toFixed(0)}`}
+            {`${(percent * 100).toFixed(0)}%`}
         </text>
     );
 };
@@ -67,7 +67,7 @@ const MiniBarChart = ({ data }) => (
             <XAxis dataKey="name" stroke="#56667A" fontSize={11} tickLine={false} interval={0} />
             <YAxis stroke="#56667A" fontSize={11} tickLine={false} allowDecimals={false} />
             <Tooltip cursor={{ fill: 'rgba(255,255,255,0.05)' }} contentStyle={TOOLTIP_STYLE} />
-            <Bar dataKey="value" radius={[4, 4, 0, 0]} maxBarSize={90}>
+            <Bar dataKey="value" radius={[1, 1, 0, 0]} maxBarSize={90}>
                 {data.map((entry, index) => <Cell key={`cell-${index}`} fill={entry.color} />)}
             </Bar>
         </BarChart>
@@ -75,7 +75,7 @@ const MiniBarChart = ({ data }) => (
 );
 
 export default function DashboardPage() {
-    const { documents, auditLogs, nonConformities } = useContext(DashboardContext);
+    const { documents, nonConformities, readerStats } = useContext(DashboardContext);
 
     const stats = useMemo(() => {
         if (!documents || documents.length === 0) return { emDia: 0, revisoesRegistradas: 0, lidos: 0, statusCounts: {}, approvedCount: 0 };
@@ -109,8 +109,12 @@ export default function DashboardPage() {
     ], [stats.approvedCount, documents.length]);
 
     const nonConformityChartData = useMemo(() => {
-        const uniqueDocIdsWithNc = new Set(nonConformities.map(nc => nc.documentId));
-        const docsWithNcCount = documents.filter(d => uniqueDocIdsWithNc.has(d.id)).length;
+        const uniqueDocIdsWithOpenNc = new Set(
+            nonConformities
+                .filter(nc => nc.status !== 'Aprovada')
+                .map(nc => nc.documentId)
+        );
+        const docsWithNcCount = documents.filter(d => uniqueDocIdsWithOpenNc.has(d.id)).length;
         const compliantDocsCount = documents.length - docsWithNcCount;
         return [
             { name: 'Conformes', value: compliantDocsCount, color: '#2FD9A8' },
@@ -119,18 +123,27 @@ export default function DashboardPage() {
     }, [documents, nonConformities]);
 
     const auditorViewChartData = useMemo(() => {
-        const viewedDocIds = new Set(
-            auditLogs
-                .filter(log => log.type === 'Revisão' && log.actor?.toLowerCase().includes('auditor'))
-                .map(log => log.documentId)
-        );
-        const viewedCount = documents.filter(d => viewedDocIds.has(d.id)).length;
+        const viewedCount = documents.filter(d => Boolean(d.auditorViewedAt)).length;
         const notViewedCount = documents.length - viewedCount;
         return [
             { name: 'Visualizados', value: viewedCount, color: '#4FA3FF' },
             { name: 'Não Visualizados', value: notViewedCount, color: '#56667A' },
         ];
-    }, [documents, auditLogs]);
+    }, [documents]);
+
+    const readerComparisonData = useMemo(() => {
+        const registered = readerStats.registeredCount || 0;
+        const expected = readerStats.expectedCount || 0;
+        const difference = Math.abs(expected - registered);
+        return [
+            { name: 'Cadastrados', value: registered, color: '#B892FF' },
+            {
+                name: registered <= expected ? 'Restantes' : 'Acima da meta',
+                value: difference,
+                color: registered <= expected ? '#4FA3FF' : '#FF8F3D',
+            },
+        ];
+    }, [readerStats]);
 
     const timeline = useMemo(() => {
         const events = [];
@@ -142,19 +155,17 @@ export default function DashboardPage() {
 
     return (
         <div className="dashboard-page">
-            <h1 style={{ fontSize: 20, fontWeight: 600, margin: "0 0 6px", letterSpacing: "-0.01em" }}>Dashboard</h1>
-            <p style={{ color: "#8FA0B3", fontSize: 12, margin: "0 0 0.75rem" }}>
-              Sistema de gestão de documentos SGI do Grupo Interjato, incluindo planos de continuidade, capacidade, instruções de trabalho, políticas, procedimentos, declarações de aplicabilidade e registros.
-            </p>
-
-            {/* Grade unica para os 5 graficos: as roscas e as barras dividem as
+            {/* Grade única para os gráficos: as roscas e as barras dividem as
                 mesmas colunas, entao nenhuma linha fica com espaco sobrando. */}
             <div className="dash-charts-grid">
-                <ChartCard title="LEITURA DOS DOCUMENTOS"><DonutChart data={reviewChartData} /></ChartCard>
+                <ChartCard title="DOCUMENTOS REVISADOS"><DonutChart data={reviewChartData} /></ChartCard>
                 <ChartCard title="STATUS DAS REVISÕES"><DonutChart data={statusChartData} /></ChartCard>
                 <ChartCard title="STATUS DE APROVAÇÃO"><DonutChart data={approvalChartData} /></ChartCard>
                 <ChartCard title="CONFORMIDADE (NCs)"><MiniBarChart data={nonConformityChartData} /></ChartCard>
                 <ChartCard title="AUDITORIA (LIDO PELO AUDITOR)"><MiniBarChart data={auditorViewChartData} /></ChartCard>
+                <ChartCard title="QUANTIDADE DE USUÁRIOS CADASTRADOS">
+                    <MiniBarChart data={readerComparisonData} />
+                </ChartCard>
             </div>
 
             <div className="dash-stats-grid">
@@ -176,7 +187,7 @@ export default function DashboardPage() {
 
             <div style={{ marginBottom: 28 }}>
               <div className="mono" style={{ fontSize: 10, color: "#56667A", letterSpacing: "0.08em", marginBottom: 5 }}>LOG DE REVISÕES · MAIS RECENTES</div>
-              <div style={{ background: "#0D1218", border: "1px solid #1E2836", borderRadius: 10, padding: "10px 0", overflowX: "auto", whiteSpace: "nowrap" }}>
+              <div style={{ background: "#0D1218", border: "1px solid #1E2836", borderRadius: 1, padding: "10px 0", overflowX: "auto", whiteSpace: "nowrap" }}>
                 {timeline.map((ev, i) => (
                   <span key={i} className="mono" style={{ fontSize: 12, color: "#8FA0B3", padding: "0 18px", borderRight: i < timeline.length - 1 ? "1px solid #1E2836" : "none", display: "inline-block" }}>
                     <span style={{ color: "#56667A" }}>{ev.data}</span>{"  "}

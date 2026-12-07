@@ -1,12 +1,11 @@
-import { useState, useEffect, createContext } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { Link, Outlet, useLocation } from 'react-router-dom';
 import DocumentViewer from './DocumentViewer';
+import { DashboardContext } from './DashboardContext';
 import {
-  LogOut, Sun, Moon, AlertTriangle, FileText, User, Users, Shield,
-  LayoutDashboard, BookOpen, GanttChartSquare
+  LogOut, AlertTriangle, User, Users,
+  LayoutDashboard, BookOpen, GanttChartSquare, Menu, X
 } from "lucide-react";
-
-export const DashboardContext = createContext(null);
 
 const parseDate = (dateStr) => {
   if (!dateStr) return new Date(0);
@@ -28,6 +27,7 @@ const roleLabels = {
   operador: "Operador",
   operator: "Operador",
   user: "Usuário",
+  leitor: "Leitor",
 };
 
 const NavLink = ({ to, icon: Icon, children }) => {
@@ -42,7 +42,7 @@ const NavLink = ({ to, icon: Icon, children }) => {
         alignItems: 'center',
         gap: '12px',
         padding: '10px 16px',
-        borderRadius: '6px',
+        borderRadius: 1,
         textDecoration: 'none',
         fontSize: '14px',
         fontWeight: 500,
@@ -57,140 +57,84 @@ const NavLink = ({ to, icon: Icon, children }) => {
   );
 };
 
+const ROUTE_TITLES = {
+  "/dashboard": "Visão Geral",
+  "/documents": "Documentos do SGI",
+  "/non-conformities": "Não-Conformidades",
+  "/logs": "Logs de Auditoria",
+  "/users": "Gerenciamento de Usuários",
+  "/profile": "Meu Perfil",
+};
+
 export default function Dashboard({ user, onLogout }) {
+  const location = useLocation();
   const [documents, setDocuments] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
   const [nonConformities, setNonConformities] = useState([]);
+  const [readerStats, setReaderStats] = useState({ registeredCount: 0, expectedCount: 95 });
+  const [headerActions, setHeaderActions] = useState(null);
   const [selected, setSelected] = useState(null);
   const [ncDocument, setNcDocument] = useState(null);
   const [ncDescription, setNcDescription] = useState("");
   const [ncIsSubmitting, setNcIsSubmitting] = useState(false);
   const [showDelayedAlert, setShowDelayedAlert] = useState(false);
-  const [isApprovingDoc, setIsApprovingDoc] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const refreshAllData = useCallback(async () => {
+    try {
+      const [docsRes, logsRes, ncRes, readerStatsRes] = await Promise.all([
+        fetch("/api/documents"),
+        fetch("/api/audit-log"),
+        fetch("/api/non-conformities"),
+        fetch("/api/dashboard/reader-stats")
+      ]);
+
+      if (docsRes.status === 401 || docsRes.status === 403) {
+        onLogout();
+        return;
+      }
+      if (docsRes.ok) {
+        const importedDocuments = await docsRes.json();
+        setDocuments(importedDocuments);
+        const delayedDocs = importedDocuments.filter(p => reviewStatus(p.date).label === "Revisão atrasada");
+        if (delayedDocs.length > 0 && !sessionStorage.getItem('delayedAlertShown')) {
+          setShowDelayedAlert(true);
+        }
+      }
+      if (logsRes.ok) setAuditLogs(await logsRes.json());
+      if (ncRes.ok) setNonConformities(await ncRes.json());
+      if (readerStatsRes.ok) setReaderStats(await readerStatsRes.json());
+    } catch (error) {
+      console.warn("Erro ao carregar dados da API.", error);
+    }
+  }, [onLogout]);
 
   useEffect(() => {
-    let cancelled = false;
-    const loadData = async () => {
-      try {
-        const token = localStorage.getItem('authToken');
-        const headers = token ? { 'Authorization': `Bearer ${token}` } : {};
-
-        const [docsRes, logsRes, ncRes] = await Promise.all([
-          fetch("/api/documents", { headers }),
-          fetch("/api/audit-log", { headers }),
-          fetch("/api/non-conformities", { headers })
-        ]);
-
-        if (!cancelled) {
-          if (docsRes.ok) {
-            const importedDocuments = await docsRes.json();
-            setDocuments(importedDocuments);
-            const delayedDocs = importedDocuments.filter(p => reviewStatus(p.date).label === "Revisão atrasada");
-            if (delayedDocs.length > 0 && !sessionStorage.getItem('delayedAlertShown')) {
-              setShowDelayedAlert(true);
-            }
-          }
-          if (logsRes.ok) setAuditLogs(await logsRes.json());
-          if (ncRes.ok) setNonConformities(await ncRes.json());
-        }
-      } catch (error) {
-        console.warn("Erro ao carregar dados da API.", error);
-      }
-    };
-
-    loadData();
-    const interval = setInterval(loadData, 30000);
+    const initTimer = setTimeout(() => {
+      refreshAllData();
+    }, 0);
+    const interval = setInterval(refreshAllData, 30000);
     return () => {
-      cancelled = true;
+      clearTimeout(initTimer);
       clearInterval(interval);
     };
-  }, []);
-
-  const handleApprove = async (docId) => {
-    try {
-      const token = localStorage.getItem('authToken');
-      const response = await fetch(`/api/documents/${docId}/approve`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        }
-      });
-      if (!response.ok) throw new Error('Erro ao aprovar documento');
-      
-      // Recarregar documentos
-      const docsRes = await fetch('/api/documents', { headers: { 'Authorization': `Bearer ${token}` } });
-      if (docsRes.ok) setDocuments(await docsRes.json());
-    } catch (error) {
-      console.error('Erro:', error);
-      alert('Erro ao aprovar documento: ' + error.message);
-    }
-  };
-
-  const handleDisapprove = async (docId) => {
-    try {
-      const token = localStorage.getItem('authToken');
-      const response = await fetch(`/api/documents/${docId}/disapprove`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        }
-      });
-      if (!response.ok) throw new Error('Erro ao desaprovar documento');
-      
-      // Recarregar documentos
-      const docsRes = await fetch('/api/documents', { headers: { 'Authorization': `Bearer ${token}` } });
-      if (docsRes.ok) setDocuments(await docsRes.json());
-    } catch (error) {
-      console.error('Erro:', error);
-      alert('Erro ao desaprovar documento: ' + error.message);
-    }
-  };
+  }, [refreshAllData]);
 
   const toggleRead = async (id, e) => {
     e.stopPropagation();
     try {
-      const token = localStorage.getItem('authToken');
       const response = await fetch(`/api/documents/${id}/review`, {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        }
+        headers: { 'Content-Type': 'application/json' }
       });
-      if (!response.ok) throw new Error('Erro ao marcar revisão');
-      
-      // Recarregar documentos
-      const docsRes = await fetch('/api/documents', { headers: { 'Authorization': `Bearer ${token}` } });
-      if (docsRes.ok) setDocuments(await docsRes.json());
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.message || 'Erro ao marcar revisão');
+      }
+      await refreshAllData();
     } catch (error) {
       console.error('Erro:', error);
       alert('Erro ao marcar revisão: ' + error.message);
-    }
-  };
-
-  const handleAuditorView = async (id, title, e) => {
-    e.stopPropagation();
-    try {
-      const token = localStorage.getItem('authToken');
-      const response = await fetch(`/api/documents/${id}/review`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        }
-      });
-      if (!response.ok) throw new Error('Erro ao marcar documento como visualizado');
-      
-      // Recarregar documentos
-      const docsRes = await fetch('/api/documents', { headers: { 'Authorization': `Bearer ${token}` } });
-      if (docsRes.ok) setDocuments(await docsRes.json());
-      
-      alert('✓ Documento marcado como visualizado pelo auditor');
-    } catch (error) {
-      console.error('Erro:', error);
-      alert('Erro: ' + error.message);
     }
   };
 
@@ -203,13 +147,9 @@ export default function Dashboard({ user, onLogout }) {
     
     setNcIsSubmitting(true);
     try {
-      const token = localStorage.getItem('authToken');
       const response = await fetch('/api/non-conformities', {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           documentId: ncDocument.id,
           documentName: ncDocument.title,
@@ -218,18 +158,14 @@ export default function Dashboard({ user, onLogout }) {
       });
       
       if (!response.ok) {
-        const err = await response.json();
+        const err = await response.json().catch(() => ({}));
         throw new Error(err.message || 'Erro ao registrar não-conformidade');
       }
       
       alert('✓ Não-conformidade registrada com sucesso');
       setNcDocument(null);
       setNcDescription('');
-      
-      // Recarregar não-conformidades
-      const token2 = localStorage.getItem('authToken');
-      const ncRes = await fetch('/api/non-conformities', { headers: { 'Authorization': `Bearer ${token2}` } });
-      if (ncRes.ok) setNonConformities(await ncRes.json());
+      await refreshAllData();
     } catch (error) {
       console.error('Erro:', error);
       alert('Erro: ' + error.message);
@@ -239,77 +175,63 @@ export default function Dashboard({ user, onLogout }) {
   };
 
   const approveDocumentByUser = async (docId) => {
-    setIsApprovingDoc(true);
     try {
-      const token = localStorage.getItem('authToken');
       const response = await fetch(`/api/documents/${docId}/user-approve`, {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        }
+        headers: { 'Content-Type': 'application/json' }
       });
       
-      if (!response.ok) throw new Error('Erro ao aprovar revisão');
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.message || 'Erro ao aprovar revisão');
+      }
       
       alert('✓ Revisão aprovada com sucesso');
-      
-      // Recarregar documentos
-      const docsRes = await fetch('/api/documents', { headers: { 'Authorization': `Bearer ${token}` } });
-      if (docsRes.ok) setDocuments(await docsRes.json());
+      await refreshAllData();
       setSelected(null);
     } catch (error) {
       console.error('Erro:', error);
       alert('Erro: ' + error.message);
-    } finally {
-      setIsApprovingDoc(false);
     }
   };
 
   const disapproveDocumentByUser = async (docId) => {
-    setIsApprovingDoc(true);
     try {
-      const token = localStorage.getItem('authToken');
       const response = await fetch(`/api/documents/${docId}/user-disapprove`, {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        }
+        headers: { 'Content-Type': 'application/json' }
       });
       
-      if (!response.ok) throw new Error('Erro ao desaprovar revisão');
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.message || 'Erro ao desaprovar revisão');
+      }
       
       alert('✓ Revisão desaprovada');
-      
-      // Recarregar documentos
-      const docsRes = await fetch('/api/documents', { headers: { 'Authorization': `Bearer ${token}` } });
-      if (docsRes.ok) setDocuments(await docsRes.json());
+      await refreshAllData();
       setSelected(null);
     } catch (error) {
       console.error('Erro:', error);
       alert('Erro: ' + error.message);
-    } finally {
-      setIsApprovingDoc(false);
     }
   };
 
-  const markDocumentViewedByAuditor = async (docId) => {
+  const markDocumentViewedByAuditor = async (docId, e) => {
+    e?.stopPropagation?.();
     try {
-      const token = localStorage.getItem('authToken');
       const response = await fetch(`/api/documents/${docId}/auditor-viewed`, {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        }
+        headers: { 'Content-Type': 'application/json' }
       });
       
-      if (!response.ok) throw new Error('Erro ao marcar documento como visto');
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.message || 'Erro ao marcar documento como visto');
+      }
       
-      // Recarregar documentos
-      const docsRes = await fetch('/api/documents', { headers: { 'Authorization': `Bearer ${token}` } });
-      if (docsRes.ok) setDocuments(await docsRes.json());
+      alert('✓ Documento marcado como visualizado pelo auditor');
+      await refreshAllData();
+      setSelected(null);
     } catch (error) {
       console.error('Erro:', error);
       alert('Erro: ' + error.message);
@@ -317,11 +239,10 @@ export default function Dashboard({ user, onLogout }) {
   };
 
   const contextValue = {
-    documents, auditLogs, nonConformities, user,
+    documents, auditLogs, nonConformities, readerStats, user, setHeaderActions,
     selected, setSelected, ncDocument, setNcDocument,
     ncDescription, setNcDescription, ncIsSubmitting,
-    handleApprove, handleDisapprove, toggleRead,
-    handleAuditorView, handleSaveNonConformity,
+    refreshAllData, toggleRead, handleSaveNonConformity,
     approveDocumentByUser, disapproveDocumentByUser, markDocumentViewedByAuditor
   };
 
@@ -340,11 +261,54 @@ export default function Dashboard({ user, onLogout }) {
     <style>{`
       @import url('https://fonts.googleapis.com/css2?family=Oxanium:wght@300;400;500;600;700;800&display=swap');
       * { box-sizing: border-box; }
+      .sgi-mobile-menu-btn { display: none; }
+      .sgi-app-footer {
+        min-height: 38px;
+        flex-shrink: 0;
+        padding: 8px 24px;
+        border-top: 1px solid #1E2836;
+        display: grid;
+        grid-template-columns: 1fr auto 1fr;
+        align-items: center;
+        gap: 8px;
+        background: #121821;
+        color: #8FA0B3;
+        font-size: 11px;
+      }
+      .sgi-app-footer-license {
+        color: #E7ECF2;
+        text-align: center;
+      }
+      .sgi-app-footer > :last-child {
+        text-align: right;
+      }
+      @media (max-width: 900px) {
+        .sgi-app-header { padding: 10px 16px !important; }
+        .sgi-app-footer {
+          grid-template-columns: 1fr;
+          padding: 8px 16px;
+          text-align: center;
+        }
+        .sgi-app-footer > :last-child { text-align: center; }
+        .sgi-page-header-actions { width: 100%; justify-content: flex-start !important; }
+        .sgi-sidebar {
+          position: fixed;
+          top: 0;
+          bottom: 0;
+          left: 0;
+          z-index: 90;
+          transform: translateX(-100%);
+          transition: transform 0.2s ease;
+        }
+        .sgi-sidebar.open { transform: translateX(0); }
+        .sgi-mobile-menu-btn { display: inline-flex !important; }
+      }
     `}</style>
     
     {/* COLUNA ESQUERDA: Sidebar */}
-    <aside style={{
+    <aside className={`sgi-sidebar ${mobileMenuOpen ? 'open' : ''}`} style={{
       width: '258px',
+      flexShrink: 0,
       background: '#121821', // Cor 'surface'
       borderRight: '1px solid #1E2836',
       display: 'flex',
@@ -361,8 +325,8 @@ export default function Dashboard({ user, onLogout }) {
       <nav style={{ display: 'flex', flexDirection: 'column', gap: '8px', flex: 1 }}>
         <NavLink to="/dashboard" icon={LayoutDashboard}>Dashboard</NavLink>
         <NavLink to="/documents" icon={BookOpen}>Documentos</NavLink>
-        <NavLink to="/non-conformities" icon={AlertTriangle}>Não-Conformidades</NavLink>
-        <NavLink to="/logs" icon={GanttChartSquare}>Logs</NavLink>
+        {user.role !== 'leitor' && <NavLink to="/non-conformities" icon={AlertTriangle}>Não-Conformidades</NavLink>}
+        {user.role !== 'leitor' && <NavLink to="/logs" icon={GanttChartSquare}>Logs</NavLink>}
         {user.role === 'admin' && <NavLink to="/users" icon={Users}>Usuários</NavLink>}
       </nav>
 
@@ -376,10 +340,10 @@ export default function Dashboard({ user, onLogout }) {
         </div>
         
         <div style={{ display: 'flex', gap: '0.5rem' }}>
-          <Link to="/profile" style={{ flex: 1, textAlign: 'center', background: '#1B2530', border: '1px solid #33445A', color: '#8FA0B3', borderRadius: 8, padding: '8px', textDecoration: 'none', fontSize: 10 }}>
+          <Link to="/profile" style={{ flex: 1, textAlign: 'center', background: '#1B2530', border: '1px solid #33445A', color: '#8FA0B3', borderRadius: 1, padding: '8px', textDecoration: 'none', fontSize: 10 }}>
             Meu Perfil
           </Link>
-          <button onClick={onLogout} title="Sair" style={{ background: '#1B2530', border: '1px solid #33445A', color: '#8FA0B3', borderRadius: 8, padding: '8px', cursor: 'pointer' }}>
+          <button onClick={onLogout} title="Sair" style={{ background: '#1B2530', border: '1px solid #33445A', color: '#8FA0B3', borderRadius: 1, padding: '8px', cursor: 'pointer' }}>
             <LogOut size={15} color="#FF8F3D" />
           </button>
         </div>
@@ -394,25 +358,68 @@ export default function Dashboard({ user, onLogout }) {
         flexDirection: 'column',
         background: '#0A0E13' // Cor de fundo do canvas para a área de conteúdo
     }}>
-        <header style={{
-            height: '70px',
+        <header className="sgi-app-header" style={{
+            minHeight: '70px',
+            height: 'auto',
             borderBottom: '1px solid #1E2836',
             flexShrink: 0,
-            padding: '0 24px',
+            padding: '10px 24px',
             display: 'flex',
             alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '12px',
             background: '#121821' // Cor 'surface' para o header
         }}>
-            {/* O conteúdo do Header pode ser dinâmico no futuro */}
-            <h2 style={{margin: 0, fontSize: 18, fontWeight: 600}}>Visão Geral</h2>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 }}>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen((prev) => !prev)}
+                className="sgi-mobile-menu-btn"
+                aria-label="Alternar menu"
+                style={{
+                  background: '#1B2530', border: '1px solid #33445A', color: '#E7ECF2',
+                  borderRadius: 1, padding: 8, cursor: 'pointer', alignItems: 'center', justifyContent: 'center'
+                }}
+              >
+                {mobileMenuOpen ? <X size={18} /> : <Menu size={18} />}
+              </button>
+              <h2 style={{margin: 0, fontSize: 18, fontWeight: 600, whiteSpace: 'nowrap'}}>{ROUTE_TITLES[location.pathname] || "Visão Geral"}</h2>
+            </div>
+            {headerActions}
         </header>
         <main style={{
             flex: 1,
+            minHeight: 0,
             overflowY: 'auto',
             padding: '24px'
         }}>
+            {showDelayedAlert && (
+              <div style={{
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12,
+                background: 'rgba(255, 93, 93, 0.1)', border: '1px solid rgba(255, 93, 93, 0.35)',
+                color: '#FF5D5D', borderRadius: 1, padding: '10px 14px', marginBottom: 16, fontSize: 12.5
+              }}>
+                <span>
+                  Atenção: existem documentos com <strong>revisão atrasada</strong> (há 12 meses ou mais) que exigem verificação.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => { sessionStorage.setItem('delayedAlertShown', '1'); setShowDelayedAlert(false); }}
+                  style={{ background: 'none', border: 'none', color: '#FF5D5D', cursor: 'pointer', fontSize: 16, lineHeight: 1 }}
+                  aria-label="Fechar aviso"
+                >
+                  ×
+                </button>
+              </div>
+            )}
             <Outlet />
         </main>
+        <footer className="sgi-app-footer">
+          <span>SGI · INTERJATO</span>
+          <span className="sgi-app-footer-license">Licença: GLPI</span>
+          <span>Criado pelo Centro de Operações de Segurança - SOC</span>
+        </footer>
     </div>
 
     {/* Visualizador do documento selecionado */}
@@ -432,7 +439,7 @@ export default function Dashboard({ user, onLogout }) {
         <div style={{
           background: '#121821',
           border: '1px solid #1E2836',
-          borderRadius: 12,
+          borderRadius: 1,
           padding: '24px',
           width: '90%',
           maxWidth: '500px',
@@ -469,7 +476,7 @@ export default function Dashboard({ user, onLogout }) {
                   width: '100%',
                   background: '#1B2530',
                   border: '1px solid #1E2836',
-                  borderRadius: 6,
+                  borderRadius: 1,
                   padding: '10px 12px',
                   color: '#8FA0B3',
                   fontSize: 12
@@ -489,7 +496,7 @@ export default function Dashboard({ user, onLogout }) {
                   width: '100%',
                   background: '#1B2530',
                   border: '1px solid #1E2836',
-                  borderRadius: 6,
+                  borderRadius: 1,
                   padding: '10px 12px',
                   color: '#8FA0B3',
                   fontSize: 12
@@ -511,7 +518,7 @@ export default function Dashboard({ user, onLogout }) {
                   width: '100%',
                   background: '#1B2530',
                   border: '1px solid #1E2836',
-                  borderRadius: 6,
+                  borderRadius: 1,
                   padding: '10px 12px',
                   color: '#E7ECF2',
                   fontSize: 12,
@@ -533,7 +540,7 @@ export default function Dashboard({ user, onLogout }) {
                   flex: 1,
                   background: '#FF5D5D',
                   border: 'none',
-                  borderRadius: 6,
+                  borderRadius: 1,
                   padding: '10px',
                   color: '#0A0E13',
                   fontSize: 12,
@@ -551,7 +558,7 @@ export default function Dashboard({ user, onLogout }) {
                   flex: 1,
                   background: '#1B2530',
                   border: '1px solid #33445A',
-                  borderRadius: 6,
+                  borderRadius: 1,
                   padding: '10px',
                   color: '#8FA0B3',
                   fontSize: 12,

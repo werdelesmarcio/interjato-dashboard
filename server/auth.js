@@ -1,8 +1,10 @@
+import 'dotenv/config';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
 import qrcode from 'qrcode';
 import { PrismaClient } from '@prisma/client';
+import { authenticateWithRadius, isRadiusEnabled } from './radius-auth.js';
 
 const prisma = new PrismaClient();
 
@@ -27,10 +29,24 @@ function base32Decode(base32) {
     return Buffer.from(bytes);
 }
 
-function verifyTOTP(token, secret, window = 1, timeStep = 30) {
+// Armazenamento temporário server-side para segredos MFA pendentes de ativação (TTL 10 min)
+const pendingMfaSecrets = new Map();
+// Proteção contra replay de códigos TOTP já utilizados (TTL 90s)
+const usedTotpCodes = new Map();
+
+function verifyTOTP(token, secret, window = 1, timeStep = 30, replayKey = null) {
+    if (!token || !secret || !/^\d{6}$/.test(String(token))) return false;
+    const now = Date.now();
+    if (replayKey) {
+        for (const [k, exp] of usedTotpCodes.entries()) {
+            if (exp <= now) usedTotpCodes.delete(k);
+        }
+        const fullKey = `${replayKey}:${token}`;
+        if (usedTotpCodes.has(fullKey)) return false;
+    }
     try {
         const key = base32Decode(secret);
-        const epoch = Math.floor(Date.now() / 1000);
+        const epoch = Math.floor(now / 1000);
         const currentCounter = Math.floor(epoch / timeStep);
         
         for (let i = -window; i <= window; i++) {
@@ -46,7 +62,10 @@ function verifyTOTP(token, secret, window = 1, timeStep = 30) {
                          (hmac[offset + 3] & 0xff);
                          
             const generatedToken = String(code % 1000000).padStart(6, '0');
-            if (generatedToken === token) {
+            if (generatedToken === String(token)) {
+                if (replayKey) {
+                    usedTotpCodes.set(`${replayKey}:${token}`, now + 90 * 1000);
+                }
                 return true;
             }
         }
@@ -66,7 +85,27 @@ function generateRandomBase32Secret(length = 16) {
     return secret;
 }
 
-const JWT_SECRET = globalThis.process?.env?.JWT_SECRET || crypto.randomBytes(32).toString('hex');
+const JWT_SECRET = globalThis.process?.env?.JWT_SECRET || (() => {
+    console.warn("⚠️  JWT_SECRET não definido no ambiente; gerando chave efêmera (sessões serão invalidadas ao reiniciar).");
+    return crypto.randomBytes(32).toString('hex');
+})();
+const SESSION_EXPIRY_MS = Number(globalThis.process?.env?.SESSION_EXPIRY || 60 * 60 * 1000);
+const COOKIE_SECURE = globalThis.process?.env?.COOKIE_SECURE === 'true';
+
+export function getAuthCookieOptions() {
+    return {
+        httpOnly: true,
+        secure: COOKIE_SECURE,
+        sameSite: 'strict',
+    };
+}
+
+export function setAuthCookie(res, token) {
+    res.cookie('authToken', token, {
+        ...getAuthCookieOptions(),
+        expires: new Date(Date.now() + SESSION_EXPIRY_MS),
+    });
+}
 
 export function validatePasswordStrength(password) {
     if (!password || password.length < 8) {
@@ -91,7 +130,7 @@ function createToken(user) {
     return jwt.sign(
         { userId: user.id, username: user.username, name: user.name, role: user.role },
         JWT_SECRET,
-        { expiresIn: '1h' }
+        { expiresIn: Math.max(60, Math.floor(SESSION_EXPIRY_MS / 1000)) }
     );
 }
 
@@ -102,6 +141,7 @@ export async function getUsers() {
             username: true,
             name: true,
             role: true,
+            authProvider: true,
             mfaEnabled: true,
         }
     });
@@ -115,19 +155,84 @@ export async function getUserById(id) {
             username: true,
             name: true,
             role: true,
+            authProvider: true,
             mfaEnabled: true,
         }
     });
 }
 
+export async function registerActiveDirectoryUser({ username, name, password }) {
+    if (!isRadiusEnabled()) {
+        return { error: 'O cadastro pelo RADIUS não está habilitado.', status: 503 };
+    }
+    const normalizedUsername = String(username || '').trim().toLowerCase();
+    const normalizedName = String(name || '').trim();
+    if (normalizedUsername.length < 3 || normalizedUsername.length > 256) {
+        return { error: 'Informe um usuário AD válido.', status: 400 };
+    }
+    if (normalizedName.length < 2 || normalizedName.length > 120) {
+        return { error: 'Informe seu nome completo.', status: 400 };
+    }
+
+    try {
+        const accepted = await authenticateWithRadius(normalizedUsername, password);
+        if (!accepted) return { error: 'As credenciais corporativas foram rejeitadas.', status: 401 };
+    } catch {
+        return { error: 'Não foi possível consultar o servidor RADIUS.', status: 503 };
+    }
+
+    const existing = await prisma.user.findUnique({ where: { username: normalizedUsername } });
+    if (existing) {
+        return { error: 'Este usuário já está cadastrado. Acesse pelo formulário de login.', status: 409 };
+    }
+
+    // A senha AD nunca é armazenada. O hash aleatório evita que a conta autentique
+    // pelo mecanismo local caso o provider seja alterado acidentalmente.
+    const passwordHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+    try {
+        const user = await prisma.user.create({
+            data: {
+                username: normalizedUsername,
+                passwordHash,
+                name: normalizedName,
+                role: 'leitor',
+                authProvider: 'radius',
+            },
+        });
+        // eslint-disable-next-line no-unused-vars
+        const { passwordHash: _, mfaSecret: __, ...safeUser } = user;
+        return { user: safeUser, token: createToken(user) };
+    } catch {
+        return { error: 'Não foi possível concluir o cadastro. Verifique se o usuário já existe.', status: 409 };
+    }
+}
+
+export function activeDirectoryOptions() {
+    return { activeDirectoryEnabled: isRadiusEnabled() };
+}
+
 export async function updateOwnProfile(id, { name, username, currentPassword, newPassword }) {
     const user = await prisma.user.findUnique({ where: { id } });
-    if (!user) return { error: 'Dados de perfil inválidos.', status: 400 };
+    if (!user) return { error: 'Usuário não encontrado.', status: 404 };
 
-    if (username && username !== user.username) {
-        const existing = await prisma.user.findUnique({ where: { username } });
+    if (user.authProvider === 'radius' && (username !== undefined || newPassword)) {
+        return { error: 'Usuário e senha são gerenciados pelo serviço corporativo.', status: 400 };
+    }
+
+    const trimmedName = name !== undefined ? name.trim() : undefined;
+    if (trimmedName !== undefined && trimmedName.length === 0) {
+        return { error: 'O nome completo não pode ficar vazio.', status: 400 };
+    }
+
+    const trimmedUsername = username !== undefined ? username.trim() : undefined;
+    if (trimmedUsername !== undefined && trimmedUsername.length < 3) {
+        return { error: 'O nome de usuário deve ter no mínimo 3 caracteres.', status: 400 };
+    }
+
+    if (trimmedUsername && trimmedUsername !== user.username) {
+        const existing = await prisma.user.findUnique({ where: { username: trimmedUsername } });
         if (existing) {
-            return { error: 'Dados de perfil inválidos.', status: 400 };
+            return { error: 'Este nome de usuário já está em uso.', status: 400 };
         }
     }
 
@@ -138,7 +243,7 @@ export async function updateOwnProfile(id, { name, username, currentPassword, ne
             return { error: passwordError, status: 400 };
         }
         if (!currentPassword || !(await bcrypt.compare(currentPassword, user.passwordHash))) {
-            return { error: 'Dados de perfil inválidos.', status: 400 };
+            return { error: 'A senha atual está incorreta.', status: 400 };
         }
         updatedHash = await bcrypt.hash(newPassword, 10);
     }
@@ -146,8 +251,8 @@ export async function updateOwnProfile(id, { name, username, currentPassword, ne
     const updatedUser = await prisma.user.update({
         where: { id },
         data: {
-            name: name?.trim() || user.name,
-            username: username?.trim() || user.username,
+            name: trimmedName || user.name,
+            username: trimmedUsername || user.username,
             passwordHash: updatedHash,
         }
     });
@@ -189,20 +294,33 @@ export async function addUser({ username, password, name, role }) {
 
 export async function updateUser(id, { name, username, role }) {
     try {
+        const existingUser = await prisma.user.findUnique({ where: { id } });
+        if (!existingUser) {
+            return { error: 'Usuário não encontrado.', status: 404 };
+        }
+
+        const trimmedUsername = username?.trim();
+        if (trimmedUsername && trimmedUsername !== existingUser.username) {
+            const conflict = await prisma.user.findUnique({ where: { username: trimmedUsername } });
+            if (conflict) {
+                return { error: 'Este nome de usuário já está cadastrado.', status: 400 };
+            }
+        }
+
         const updatedUser = await prisma.user.update({
             where: { id },
             data: {
-                name: name || undefined,
-                username: username || undefined,
+                name: name?.trim() || undefined,
+                username: trimmedUsername || undefined,
                 role: role || undefined,
             }
         });
 
         // eslint-disable-next-line no-unused-vars
         const { passwordHash: _, mfaSecret: __, ...safeUser } = updatedUser;
-        return safeUser;
+        return { user: safeUser };
     } catch {
-        return null;
+        return { error: 'Erro ao atualizar usuário.', status: 500 };
     }
 }
 
@@ -220,26 +338,34 @@ export async function mfaSetup(userId) {
     if (!user) return { error: 'Usuário não encontrado.', status: 404 };
 
     const secret = generateRandomBase32Secret();
+    pendingMfaSecrets.set(userId, { secret, expiresAt: Date.now() + 10 * 60 * 1000 });
     const otpauth = `otpauth://totp/SGI-Interjato:${user.username}?secret=${secret}&issuer=SGI-Interjato`;
     const qrCodeDataUrl = await qrcode.toDataURL(otpauth);
 
     return { secret, qrCodeDataUrl };
 }
 
-export async function mfaVerifyAndEnable(userId, { secret, code }) {
+export async function mfaVerifyAndEnable(userId, { code }) {
     const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user) return { error: 'Usuário não encontrado.', status: 404 };
 
-    const verified = verifyTOTP(code, secret);
+    const pending = pendingMfaSecrets.get(userId);
+    if (!pending || pending.expiresAt < Date.now()) {
+        pendingMfaSecrets.delete(userId);
+        return { error: 'Sessão de configuração MFA expirada. Inicie a configuração novamente.', status: 400 };
+    }
+
+    const verified = verifyTOTP(code, pending.secret, 1, 30, `setup-${userId}`);
 
     if (!verified) {
         return { error: 'Código de verificação inválido. Tente novamente.', status: 400 };
     }
 
+    pendingMfaSecrets.delete(userId);
     await prisma.user.update({
         where: { id: userId },
         data: {
-            mfaSecret: secret,
+            mfaSecret: pending.secret,
             mfaEnabled: true,
         }
     });
@@ -251,7 +377,15 @@ export async function mfaDisable(userId, { password }) {
     const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user) return { error: 'Usuário não encontrado.', status: 404 };
 
-    if (!password || !(await bcrypt.compare(password, user.passwordHash))) {
+    if (user.authProvider === 'radius') {
+        try {
+            if (!await authenticateWithRadius(user.username, password)) {
+                return { error: 'Senha incorreta.', status: 400 };
+            }
+        } catch {
+            return { error: 'Senha incorreta.', status: 400 };
+        }
+    } else if (!password || !(await bcrypt.compare(password, user.passwordHash))) {
         return { error: 'Senha incorreta.', status: 400 };
     }
 
@@ -267,52 +401,74 @@ export async function mfaDisable(userId, { password }) {
 }
 
 export async function login(req, res) {
-    const { username, password, code } = req.body;
+    try {
+        const { username, password, code } = req.body;
 
-    if (!username || !password) {
-        return res.status(400).json({ message: 'Usuário e senha são obrigatórios.' });
-    }
-
-    const user = await prisma.user.findUnique({ where: { username } });
-
-    if (!user) {
-        return res.status(401).json({ message: 'Credenciais inválidas.' });
-    }
-
-    const result = await bcrypt.compare(password, user.passwordHash);
-    if (!result) {
-        return res.status(401).json({ message: 'Credenciais inválidas.' });
-    }
-
-    // Se MFA estiver habilitado para este usuário
-    if (user.mfaEnabled) {
-        if (!code) {
-            return res.status(200).json({ mfaRequired: true });
+        if (!username || !password) {
+            return res.status(400).json({ message: 'Usuário e senha são obrigatórios.' });
         }
 
-        const verified = verifyTOTP(code, user.mfaSecret);
+        const loginUsername = String(username).trim();
+        const user = await prisma.user.findUnique({ where: { username: loginUsername } })
+            || await prisma.user.findUnique({ where: { username: loginUsername.toLowerCase() } });
 
-        if (!verified) {
-            return res.status(401).json({ message: 'Código MFA de 6 dígitos inválido ou expirado.' });
+        if (!user) {
+            return res.status(401).json({ message: 'Credenciais inválidas.' });
         }
+
+        if (user.authProvider === 'radius') {
+            try {
+                if (!await authenticateWithRadius(user.username, password)) {
+                    return res.status(401).json({ message: 'Credenciais inválidas.' });
+                }
+            } catch {
+                return res.status(503).json({ message: 'Não foi possível consultar o servidor RADIUS.' });
+            }
+            if (user.mfaEnabled) {
+                if (!code) return res.status(200).json({ mfaRequired: true });
+                if (!verifyTOTP(code, user.mfaSecret, 1, 30, `login-${user.id}`)) {
+                    return res.status(401).json({ message: 'Código MFA de 6 dígitos inválido ou expirado.' });
+                }
+            }
+            const token = createToken(user);
+            setAuthCookie(res, token);
+            // eslint-disable-next-line no-unused-vars
+            const { passwordHash: _, mfaSecret: __, ...safeUser } = user;
+            return res.json({ user: safeUser });
+        }
+
+        const result = await bcrypt.compare(password, user.passwordHash);
+        if (!result) {
+            return res.status(401).json({ message: 'Credenciais inválidas.' });
+        }
+
+        // Se MFA estiver habilitado para este usuário
+        if (user.mfaEnabled) {
+            if (!code) {
+                return res.status(200).json({ mfaRequired: true });
+            }
+
+            const verified = verifyTOTP(code, user.mfaSecret, 1, 30, `login-${user.id}`);
+
+            if (!verified) {
+                return res.status(401).json({ message: 'Código MFA de 6 dígitos inválido ou expirado.' });
+            }
+        }
+
+        const token = createToken(user);
+        setAuthCookie(res, token);
+
+        // eslint-disable-next-line no-unused-vars
+        const { passwordHash: _, mfaSecret: __, ...safeUser } = user;
+        res.json({ user: safeUser });
+    } catch (error) {
+        console.error('Erro ao processar login:', error);
+        res.status(500).json({ message: 'Erro interno ao processar autenticação.' });
     }
-
-    const token = createToken(user);
-    
-    res.cookie('authToken', token, {
-        httpOnly: true, // Impede acesso via JavaScript no cliente
-        secure: process.env.NODE_ENV === 'production', // Envia apenas em HTTPS
-        sameSite: 'strict', // Proteção contra CSRF
-        expires: new Date(Date.now() + 60 * 60 * 1000), // Expira em 1 hora
-    });
-
-    // eslint-disable-next-line no-unused-vars
-    const { passwordHash: _, mfaSecret: __, ...safeUser } = user;
-    res.json({ user: safeUser });
 }
 
 export function logout(req, res) {
-    res.clearCookie('authToken');
+    res.clearCookie('authToken', getAuthCookieOptions());
     res.status(200).json({ message: 'Logout realizado com sucesso.' });
 }
 
@@ -339,45 +495,32 @@ export async function ensureDefaultUsers() {
         data: { role: 'operador' }
     });
 
-    const auditorExists = await prisma.user.findUnique({ where: { username: 'auditor' } });
-    if (!auditorExists) {
-        const passwordHash = await bcrypt.hash('auditor', 10);
-        await prisma.user.create({
-            data: {
-                username: 'auditor',
-                passwordHash,
-                name: 'Auditor do SGI',
-                role: 'auditor',
-            }
-        });
-        console.log('Usuário auditor padrão criado com sucesso.');
+    if (globalThis.process?.env?.SEED_DEFAULT_USERS !== 'true') {
+        return;
     }
 
-    const marcioExists = await prisma.user.findUnique({ where: { username: 'marcio.soares' } });
-    if (!marcioExists) {
-        const passwordHash = await bcrypt.hash('operador', 10);
-        await prisma.user.create({
-            data: {
-                username: 'marcio.soares',
-                passwordHash,
-                name: 'Márcio Soares',
-                role: 'operador',
-            }
-        });
-        console.log('Usuário Márcio Soares padrão criado com sucesso.');
-    }
+    const defaultUsers = [
+        { username: 'auditor', name: 'Auditor do SGI', role: 'auditor', password: process.env.DEFAULT_AUDITOR_PASSWORD, passwordVariable: 'DEFAULT_AUDITOR_PASSWORD' },
+        { username: 'marcio.soares', name: 'Márcio Soares', role: 'operador', password: process.env.DEFAULT_OPERATOR_PASSWORD, passwordVariable: 'DEFAULT_OPERATOR_PASSWORD' },
+        { username: 'wallyson.silva', name: 'Wallyson Silva', role: 'operador', password: process.env.DEFAULT_OPERATOR_PASSWORD, passwordVariable: 'DEFAULT_OPERATOR_PASSWORD' },
+    ];
 
-    const wallysonExists = await prisma.user.findUnique({ where: { username: 'wallyson.silva' } });
-    if (!wallysonExists) {
-        const passwordHash = await bcrypt.hash('operador', 10);
+    for (const defaultUser of defaultUsers) {
+        const existingUser = await prisma.user.findUnique({ where: { username: defaultUser.username } });
+        if (existingUser) continue;
+        if (!defaultUser.password || defaultUser.password.length < 12) {
+            throw new Error(`Defina ${defaultUser.passwordVariable} com pelo menos 12 caracteres para criar o usuário ${defaultUser.username}.`);
+        }
+
+        const passwordHash = await bcrypt.hash(defaultUser.password, 10);
         await prisma.user.create({
             data: {
-                username: 'wallyson.silva',
+                username: defaultUser.username,
                 passwordHash,
-                name: 'Wallyson Silva',
-                role: 'operador',
+                name: defaultUser.name,
+                role: defaultUser.role,
             }
         });
-        console.log('Usuário Wallyson Silva padrão criado com sucesso.');
+        console.log(`Usuário ${defaultUser.username} padrão criado com sucesso.`);
     }
 }

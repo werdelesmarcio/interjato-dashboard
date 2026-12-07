@@ -14,6 +14,9 @@ O sistema conta com quatro perfis principais de usuários que possuem responsabi
 | **Auditor (`auditor`)** | Leitura de documentos. Botões de auditoria exclusivos liberados. | Apenas visualização de registros e status das NCs. Não pode alterar estados. |
 | **Operador (`operador` / `operator`)** | Leitura de documentos e responsabilidade de revisar o documento (marcação de check). | Capacidade de corrigir e aplicar tratamento a NCs registradas. |
 | **Usuário (`user`)** | Leitura e capacidade de aprovar ou desaprovar revisões concluídas. | Analisa ações corretivas dos operadores e aprova tratamento de NCs. |
+| **Leitor (`leitor`)** | Acesso de leitura aos documentos do SGI, autenticado pelo FreeRADIUS integrado ao AD. | Sem acesso a logs ou não-conformidades. Não pode alterar documentos ou aprovar ações. |
+
+Contas corporativas podem se cadastrar na tela de login quando o FreeRADIUS estiver configurado. O cadastro valida as credenciais pelo RADIUS e cria uma conta local com perfil `leitor`; as senhas não são armazenadas no SGI e voltam a ser validadas em cada login.
 
 ---
 

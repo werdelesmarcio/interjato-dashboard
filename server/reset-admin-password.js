@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import bcrypt from 'bcrypt';
 import { PrismaClient } from '@prisma/client';
 
@@ -5,7 +6,10 @@ const prisma = new PrismaClient();
 
 async function resetAdminPassword() {
     try {
-        const newPassword = 'admin123';
+        const newPassword = process.env.ADMIN_PASSWORD;
+        if (!newPassword || newPassword.length < 12) {
+            throw new Error('Defina ADMIN_PASSWORD com pelo menos 12 caracteres no ambiente.');
+        }
         const passwordHash = await bcrypt.hash(newPassword, 10);
 
         // Verifica se o usuário admin existe
@@ -31,7 +35,7 @@ async function resetAdminPassword() {
             console.log('✓ Senha do usuário admin resetada com sucesso!');
         }
 
-        console.log(`\nCredenciais de acesso:\nUsername: admin\nPassword: admin123`);
+        console.log('\nA senha do usuário admin foi definida pelo valor de ADMIN_PASSWORD.');
         process.exit(0);
     } catch (error) {
         console.error('✗ Erro ao resetar senha:', error.message);

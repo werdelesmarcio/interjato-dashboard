@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import './App.css'
 import Dashboard from './Dashboard'
@@ -38,6 +38,16 @@ function App() {
     checkSession();
   }, []);
 
+  const handleLogout = useCallback(async () => {
+    try {
+      await fetch('/api/logout', { method: 'POST' });
+    } catch (error) {
+      console.error("Erro ao fazer logout:", error);
+    } finally {
+      setUser(null);
+    }
+  }, []);
+
   useEffect(() => {
     if (!user) return undefined;
     
@@ -60,20 +70,10 @@ function App() {
       clearTimeout(inactivityTimer);
       activityEvents.forEach((eventName) => window.removeEventListener(eventName, resetInactivityTimer));
     };
-  }, [user]);
+  }, [user, handleLogout]);
 
   const handleLoginSuccess = (loggedInUser) => {
     setUser(loggedInUser);
-  };
-
-  const handleLogout = async () => {
-    try {
-      await fetch('/api/logout', { method: 'POST' });
-    } catch (error) {
-      console.error("Erro ao fazer logout:", error);
-    } finally {
-      setUser(null);
-    }
   };
 
   if (loading) {
@@ -95,9 +95,9 @@ function App() {
           <Route path="dashboard" element={<DashboardPage />} />
           <Route path="documents" element={<Documents />} />
           <Route path="users" element={user && user.role === 'admin' ? <Users /> : <Navigate to="/dashboard" />} />
-          <Route path="profile" element={<Profile />} />
-          <Route path="non-conformities" element={<NonConformities user={user} />} />
-          <Route path="logs" element={<Logs />} />
+          <Route path="profile" element={<Profile onProfileUpdate={setUser} />} />
+          <Route path="non-conformities" element={user?.role === 'leitor' ? <Navigate to="/documents" /> : <NonConformities user={user} />} />
+          <Route path="logs" element={user?.role === 'leitor' ? <Navigate to="/documents" /> : <Logs />} />
         </Route>
         
         {/* Rota de fallback para redirecionar para o login caso não haja usuário */}

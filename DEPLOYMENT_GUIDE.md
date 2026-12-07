@@ -10,6 +10,25 @@
 
 ## ✅ PASSO 1: Preparação - Backup Seguro (CRUCIAL)
 
+### Integração FreeRADIUS / Active Directory (opcional)
+
+Para habilitar cadastro e login dos leitores pelo FreeRADIUS, configure no `.env` do servidor:
+
+```env
+RADIUS_HOST=radius.exemplo.local
+RADIUS_AUTH_PORT=1812
+RADIUS_SECRET=segredo-compartilhado
+RADIUS_NAS_IDENTIFIER=interjato-sgi
+RADIUS_TIMEOUT_MS=2500
+RADIUS_EXPECTED_READER_COUNT=95
+```
+
+Cadastre o IP do servidor da aplicação como cliente no FreeRADIUS, usando o mesmo segredo compartilhado, e libere UDP na porta configurada. O FreeRADIUS deve aceitar autenticação PAP para esse cliente e consultar o AD. A tela valida as credenciais pelo RADIUS, cria a conta com perfil somente leitura e não armazena a senha corporativa. O dashboard compara os leitores cadastrados no SGI com `RADIUS_EXPECTED_READER_COUNT` (referência inicial: 95). Mantenha o tráfego RADIUS na rede interna protegida. Aplique a migração Prisma (`npx prisma migrate deploy`) e reinicie a API.
+
+### Senhas de inicialização
+
+Defina `ADMIN_PASSWORD` no `.env` antes de executar `node init-admin.js` ou `node server/reset-admin-password.js`. Use uma senha forte com pelo menos 12 caracteres. Se `SEED_DEFAULT_USERS=true`, configure também `DEFAULT_AUDITOR_PASSWORD` e `DEFAULT_OPERATOR_PASSWORD`; não habilite a criação de usuários seed em produção sem definir esses valores.
+
 ### 1.1 Fazer Backup Completo do Banco de Dados Atual
 
 ```bash
