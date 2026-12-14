@@ -8,12 +8,12 @@ const ICONS = { Flame, Zap, HeartPulse, WifiOff, Activity, Radar, Gauge, FileTex
 const CATEGORY_ACCENT = {
   "Continuidade": "#FF8F3D", "Capacidade": "#4FA3FF", "Instrução de Trabalho": "#B892FF",
   "Política": "#FF5D5D", "Procedimento": "#cb1414", "Declaração de Aplicabilidade": "#2FD9A8",
-  "Registros": "#F472B6",
+  "Registros": "#F472B6", "Outros": "#38BDF8",
 };
 
 const CATEGORY_ORDER = [
   "Continuidade", "Capacidade", "Instrução de Trabalho", "Política",
-  "Procedimento", "Declaração de Aplicabilidade", "Registros", "Manual",
+  "Procedimento", "Declaração de Aplicabilidade", "Registros", "Manual", "Outros",
 ];
 
 const getAccent = (category) => CATEGORY_ACCENT[category] || "#8FA0B3";
@@ -82,26 +82,30 @@ const getDocumentStatus = (doc) => {
 const UPLOAD_FOLDERS = [
   { value: "ITs", label: "ITs — Instruções de Trabalho" },
   { value: "PGs", label: "PGs — Procedimentos" },
-  { value: "PLs", label: "PLs — Planos de Continuidade" },
   { value: "POLs", label: "POLs — Políticas" },
   { value: "REGs", label: "REGs — Registros" },
   { value: "MSGSI, SoA", label: "MSGSI, SoA — Manual e SoA" },
+  { value: "Outros", label: "Outros — Documentos Gerais" },
 ];
 
+const CODE_UPLOAD_PATTERN = /(?:^|[^A-Za-z0-9])((?:POL|PG|IT|REG)(?:[-\s_])?\d{2,})(?=$|[^A-Za-z0-9])/i;
+const MSGSI_SOA_UPLOAD_PATTERN = /(?:^|[^A-Za-z0-9])(MSGSI|SOA)(?=$|[^A-Za-z0-9])/i;
+
 const inferUploadFolder = (fileName) => {
-  const upper = fileName.toUpperCase();
-  const code = upper.match(/\b(POL|PL|PG|IT|REG)[\s_-]?\d{2,}\b/)?.[1];
-  if (code) {
+  const normalized = String(fileName || "").normalize("NFC").trim();
+  const stem = normalized.replace(/\.[^.]+$/, "");
+  const codeMatch = stem.match(CODE_UPLOAD_PATTERN);
+  if (codeMatch?.[1]) {
+    const prefix = codeMatch[1].toUpperCase().replace(/[^A-Z]/g, "");
     return {
       IT: "ITs",
       PG: "PGs",
-      PL: "PLs",
       POL: "POLs",
       REG: "REGs",
-    }[code];
+    }[prefix] || "Outros";
   }
-  if (/\b(MSGSI|SOA)\b/.test(upper)) return "MSGSI, SoA";
-  return null;
+  if (MSGSI_SOA_UPLOAD_PATTERN.test(stem)) return "MSGSI, SoA";
+  return "Outros";
 };
 
 export default function Documents() {
@@ -170,17 +174,18 @@ export default function Documents() {
   const handleSelectFiles = (fileList) => {
     const selected = Array.from(fileList || []).filter((f) => /\.(pdf|docx|xlsx)$/i.test(f.name));
     const items = selected.map((file) => {
-      const folder = inferUploadFolder(file.name);
-      const targetSource = folder ? `${folder}/${file.name}` : "";
+      const normalizedName = file.name.normalize("NFC").replace(/\s+/g, " ").trim();
+      const folder = inferUploadFolder(normalizedName);
+      const targetSource = `${folder}/${normalizedName}`;
       const willReplace = (documents || []).some(
-        (d) => d.sourceFile === targetSource || d.sourceFile === `${folder}\\${file.name}`
+        (d) => (d.sourceFile || "").replace(/\\/g, "/").normalize("NFC") === targetSource
       );
       return {
         file,
         folder,
         willReplace,
-        status: folder ? "pending" : "error",
-        message: folder ? "" : "Tipo não identificado. O nome precisa conter o código do documento (IT, PG, PL, POL, REG, MSGSI ou SoA).",
+        status: "pending",
+        message: "",
       };
     });
     setUploadQueue(items);
@@ -319,7 +324,14 @@ export default function Documents() {
       acc[category].push(doc);
       return acc;
     }, {});
-    return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
+    return Object.entries(groups).sort(([a], [b]) => {
+      const ia = CATEGORY_ORDER.indexOf(a);
+      const ib = CATEGORY_ORDER.indexOf(b);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return a.localeCompare(b);
+    });
   }, [filtered]);
 
   const uploadSubmitDisabled = isUploading || uploadQueue.length === 0 || uploadQueue.some((item) => !item.folder)
@@ -397,7 +409,9 @@ export default function Documents() {
                       </div>
                     </div>
                     <div>
-                      <div className="mono" style={{ fontSize: 11, color: accent, marginBottom: 4, fontWeight: 600 }}>{plan.id} · REV {plan.rev}</div>
+                      <div className="mono" style={{ fontSize: 11, color: accent, marginBottom: 4, fontWeight: 600 }}>
+                        {plan.id === plan.title ? `REV ${plan.rev}` : `${plan.id} · REV ${plan.rev}`}
+                      </div>
                       <div className="plan-title" style={{ fontSize: 14.5, fontWeight: 600, lineHeight: 1.3, color: "#E7ECF2" }}>{plan.title}</div>
                       {plan.needsReview ? (
                         <div className="plan-needs-review" style={{ marginTop: 8, color: "#FFC24D", fontSize: 11.5, lineHeight: 1.35 }}>
@@ -564,7 +578,7 @@ export default function Documents() {
               <div>
                 <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600, color: "#E7ECF2" }}>Enviar ou Atualizar Documentos</h2>
                 <p style={{ margin: "4px 0 0", fontSize: 12, color: "#8FA0B3" }}>
-                  Selecione arquivos PDF ou DOCX (máx. 20 MB cada). Arquivos com o mesmo nome na pasta substituem a versão atual e voltam para revisão.
+                  Selecione arquivos PDF, DOCX ou XLSX (máx. 20 MB cada). Arquivos com o mesmo nome na pasta substituem a versão atual e voltam para revisão.
                 </p>
               </div>
               <button

@@ -6,7 +6,7 @@ import { DashboardContext } from './DashboardContext';
 const CATEGORY_ACCENT = {
   "Continuidade": "#FF8F3D", "Capacidade": "#4FA3FF", "Instrução de Trabalho": "#B892FF",
   "Política": "#FF5D5D", "Procedimento": "#cb1414", "Declaração de Aplicabilidade": "#2FD9A8",
-  "Registros": "#F472B6",
+  "Registros": "#F472B6", "Outros": "#38BDF8",
 };
 
 const getAccent = (category) => CATEGORY_ACCENT[category] || "#8FA0B3";
@@ -253,7 +253,7 @@ export default function DocumentViewer({ document: doc, onClose }) {
         }}>
           <div style={{ minWidth: 0, flex: 1 }}>
             <div className="mono" style={{ fontSize: 11, color: accent, fontWeight: 600, marginBottom: 4 }}>
-              {doc.id} · REV {doc.rev}
+              {doc.id === doc.title ? `REV ${doc.rev}` : `${doc.id} · REV ${doc.rev}`}
             </div>
             <h3 style={{ margin: 0, fontSize: 18, fontWeight: 600, color: "#E7ECF2", lineHeight: 1.3 }}>
               {doc.title}

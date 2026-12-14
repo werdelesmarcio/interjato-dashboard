@@ -12,7 +12,7 @@ import rateLimit from "express-rate-limit";
 import cookieParser from "cookie-parser";
 import { PrismaClient } from "@prisma/client";
 import { body, validationResult } from "express-validator";
-import { importDocument, extractDocumentId, computeFileHash, folderForDocumentId } from "./importer.js";
+import { importDocument, extractDocumentId, computeFileHash, resolveUploadTarget } from "./importer.js";
 import { login, logout, verifyToken, setAuthCookie, getUsers, getUserById, updateOwnProfile, addUser, updateUser, deleteUser, mfaSetup, mfaVerifyAndEnable, mfaDisable, ensureDefaultUsers, registerActiveDirectoryUser, activeDirectoryOptions } from "./auth.js";
 
 const prisma = new PrismaClient();
@@ -212,6 +212,7 @@ async function collectFiles(directory) {
 }
 
 await fs.mkdir(documentsRoot, { recursive: true });
+await fs.mkdir(path.join(documentsRoot, "Outros"), { recursive: true });
 await ensureDefaultUsers();
 await rebuildCatalog();
 
@@ -881,15 +882,6 @@ app.delete('/api/users/:id', verifyToken, async (req, res) => {
     }
 });
 
-const ALLOWED_UPLOAD_FOLDERS = new Set([
-  "ITs",
-  "PGs",
-  "PLs",
-  "POLs",
-  "REGs",
-  "MSGSI, SoA",
-]);
-
 function isValidDocumentMagicBytes(buffer, ext) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 4) return false;
   if (ext === ".pdf") {
@@ -911,28 +903,31 @@ app.post(
     }
     try {
       const rawFolder = String(req.get("X-Target-Folder") || "").trim();
-      const rawFileName = decodeURIComponent(String(req.get("X-File-Name") || "")).trim();
-
-      if (!ALLOWED_UPLOAD_FOLDERS.has(rawFolder)) {
-        return res.status(400).json({ message: "Pasta de destino inválida." });
+      let rawFileName;
+      try {
+        rawFileName = decodeURIComponent(String(req.get("X-File-Name") || "")).trim();
+      } catch {
+        return res.status(400).json({ message: "Nome de arquivo inválido." });
       }
 
-      const safeFileName = Array.from(path.basename(rawFileName))
-        .filter((ch) => ch.charCodeAt(0) >= 32 && !'<>:"/\\|?*'.includes(ch))
-        .join("")
-        .trim();
-      const ext = path.extname(safeFileName).toLowerCase();
-      if (!safeFileName || ![".pdf", ".docx", ".xlsx"].includes(ext)) {
-        return res.status(400).json({ message: "Nome ou extensão de arquivo inválida. Envie apenas .pdf, .docx ou .xlsx." });
+      const target = resolveUploadTarget({ targetFolder: rawFolder, fileName: rawFileName });
+      if (target.error) {
+        return res.status(target.status).json({ message: target.error });
       }
+      const { safeFileName, ext, documentId, targetFolder } = target;
 
-      const documentId = extractDocumentId(safeFileName);
-      const expectedFolder = folderForDocumentId(documentId);
-      if (!expectedFolder) {
-        return res.status(400).json({ message: "Não foi possível identificar o tipo do documento pelo código no nome do arquivo." });
-      }
-      if (rawFolder !== expectedFolder) {
-        return res.status(400).json({ message: `O documento ${documentId} deve ser salvo na pasta ${expectedFolder}.` });
+      const existingWithSameId = await prisma.document.findUnique({
+        where: { id: documentId },
+        select: { sourceFile: true },
+      });
+      const targetRelativePath = `${targetFolder}/${safeFileName}`;
+      if (
+        existingWithSameId
+        && existingWithSameId.sourceFile.replace(/\\/g, "/").normalize("NFC") !== targetRelativePath
+      ) {
+        return res.status(409).json({
+          message: `Já existe um documento "${documentId}" salvo em ${existingWithSameId.sourceFile}. Envie para essa pasta para substituí-lo ou renomeie o arquivo.`,
+        });
       }
 
       let requestedAccess;
@@ -955,7 +950,7 @@ app.post(
         return res.status(400).json({ message: "O conteúdo do arquivo não corresponde a um PDF, DOCX ou XLSX válido." });
       }
 
-      const folderPath = path.resolve(documentsRoot, rawFolder);
+      const folderPath = path.resolve(documentsRoot, targetFolder);
       const destPath = path.resolve(folderPath, safeFileName);
       if (!destPath.startsWith(`${folderPath}${path.sep}`)) {
         return res.status(400).json({ message: "Caminho de destino inválido." });
@@ -999,15 +994,15 @@ app.post(
         date: new Date(),
         status: "Pendente de revisão",
         details: existed
-          ? `Arquivo substituído via painel admin em ${rawFolder}/${safeFileName}`
-          : `Novo arquivo enviado via painel admin para ${rawFolder}/${safeFileName}`,
+          ? `Arquivo substituído via painel admin em ${targetFolder}/${safeFileName}`
+          : `Novo arquivo enviado via painel admin para ${targetFolder}/${safeFileName}`,
       });
 
       const docs = await findDocumentsForUser(req.user);
       res.status(existed ? 200 : 201).json({
         ok: true,
         replaced: existed,
-        file: `${rawFolder}/${safeFileName}`,
+        file: `${targetFolder}/${safeFileName}`,
         documentId: docId,
         documents: await formatDocumentsWithRevisions(docs, { includeAccessMetadata: true }),
       });

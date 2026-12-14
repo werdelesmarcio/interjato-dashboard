@@ -8,7 +8,8 @@ import * as cheerio from "cheerio";
 import { JSDOM } from "jsdom";
 import DOMPurify from "dompurify";
 
-const CODE_PATTERN = /\b((?:POL|PL|PG|IT|REG)[-\s]?\d{2,})\b/i;
+const CODE_PATTERN = /(?:^|[^A-Za-z0-9])((?:POL|PG|IT|REG)(?:[-\s_])?\d{2,})(?=$|[^A-Za-z0-9])/i;
+const MSGSI_SOA_PATTERN = /(?:^|[^A-Za-z0-9])(MSGSI|SOA)(?=$|[^A-Za-z0-9])/i;
 
 const domWindow = new JSDOM("").window;
 const purify = DOMPurify(domWindow);
@@ -140,15 +141,32 @@ async function extractSpreadsheet(buffer) {
   };
 }
 
-function categoryFor(code) {
-  const upper = (code || "").toUpperCase().replace(/\s+/g, "-");
-  if (upper.startsWith("POL-")) return "Política";
-  if (upper.startsWith("IT-")) return "Instrução de Trabalho";
-  if (upper.startsWith("PG-")) return "Procedimento";
-  if (upper === "SOA") return "Declaração de Aplicabilidade";
-  if (upper.startsWith("PL-")) return "Continuidade";
-  if (upper.startsWith("REG-")) return "Registros";
-  return "Manual";
+const FOLDER_CATEGORIES = {
+  ITs: "Instrução de Trabalho",
+  PGs: "Procedimento",
+  PLs: "Continuidade",
+  POLs: "Política",
+  REGs: "Registros",
+  "MSGSI, SoA": "Manual",
+  Outros: "Outros",
+};
+
+export function isStandardDocumentCode(code) {
+  const normalized = String(code || "").normalize("NFC").trim();
+  return CODE_PATTERN.test(normalized) || MSGSI_SOA_PATTERN.test(normalized);
+}
+
+function categoryFor(code, relativeSource = "") {
+  const upper = String(code || "").normalize("NFC").toUpperCase().replace(/[\s_]+/g, "-");
+  if (/^POL-\d{2,}/.test(upper)) return "Política";
+  if (/^IT-\d{2,}/.test(upper)) return "Instrução de Trabalho";
+  if (/^PG-\d{2,}/.test(upper)) return "Procedimento";
+  if (/^REG-\d{2,}/.test(upper)) return "Registros";
+  if (upper === "SOA" || /(?:^|[^A-Z0-9])SOA(?=$|[^A-Z0-9])/.test(upper)) return "Declaração de Aplicabilidade";
+  if (upper === "MSGSI" || /(?:^|[^A-Z0-9])MSGSI(?=$|[^A-Z0-9])/.test(upper)) return "Manual";
+
+  const topFolder = String(relativeSource || "").split(/[\\/]/)[0];
+  return FOLDER_CATEGORIES[topFolder] || "Outros";
 }
 
 function cleanCasing(str) {
@@ -170,6 +188,10 @@ function cleanCasing(str) {
 }
 
 function extractTitle(html, text, filePath, code) {
+    if (!isStandardDocumentCode(code)) {
+      return path.basename(filePath, path.extname(filePath)).trim();
+    }
+
     const cleanCode = (code || "").toUpperCase().replace(/[\s\-_]+/g, "");
     
     // Mapeamento de Overrides para casos excepcionais de formatação complexa ou arquivos externos
@@ -359,24 +381,73 @@ async function extractAndProcessContent(filePath) {
     return { buffer, text: rawText, titleHtml, html: $.html() };
 }
 
-export function extractDocumentId(filePath) {
-    return path.basename(filePath).match(CODE_PATTERN)?.[1]?.toUpperCase() || path.basename(filePath, path.extname(filePath));
+export function sanitizeSavedFileName(fileName) {
+  return Array.from(path.basename(String(fileName || "").normalize("NFC").trim()))
+    .filter((ch) => ch.charCodeAt(0) >= 32 && !'<>:"/\\|?*'.includes(ch))
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
-export function folderForDocumentId(documentId) {
-    const normalizedId = String(documentId || '').toUpperCase().replace(/[\s_-]+/g, '');
-    const codeMatch = normalizedId.match(/^(POL|PL|PG|IT|REG)\d{2,}/);
-    if (codeMatch) {
-        return {
-            IT: 'ITs',
-            PG: 'PGs',
-            PL: 'PLs',
-            POL: 'POLs',
-            REG: 'REGs',
-        }[codeMatch[1]];
-    }
-    if (normalizedId === 'MSGSI' || normalizedId === 'SOA') return 'MSGSI, SoA';
-    return null;
+export function extractDocumentId(filePath) {
+  const baseFile = path.basename(String(filePath || "").normalize("NFC"));
+  const codeMatch = baseFile.match(CODE_PATTERN);
+  if (codeMatch?.[1]) {
+    return codeMatch[1].toUpperCase();
+  }
+  const stem = path.basename(baseFile, path.extname(baseFile)).replace(/\s+/g, " ").trim();
+  if (stem.toUpperCase() === "MSGSI") return "MSGSI";
+  if (stem.toUpperCase() === "SOA") return "SoA";
+  return stem;
+}
+
+export const ALLOWED_UPLOAD_FOLDERS = new Set([
+  "ITs",
+  "PGs",
+  "POLs",
+  "REGs",
+  "MSGSI, SoA",
+  "Outros",
+]);
+
+export function folderForDocumentId(documentIdOrFileName) {
+  const normalized = String(documentIdOrFileName || "").normalize("NFC").trim();
+  const stem = path.basename(normalized, path.extname(normalized));
+  const codeMatch = stem.match(CODE_PATTERN);
+  if (codeMatch?.[1]) {
+    const prefix = codeMatch[1].toUpperCase().replace(/[^A-Z]/g, "");
+    if (prefix === "IT") return "ITs";
+    if (prefix === "PG") return "PGs";
+    if (prefix === "POL") return "POLs";
+    if (prefix === "REG") return "REGs";
+  }
+  if (MSGSI_SOA_PATTERN.test(stem)) {
+    return "MSGSI, SoA";
+  }
+  return "Outros";
+}
+
+export function resolveUploadTarget({ targetFolder, fileName }) {
+  const safeFileName = sanitizeSavedFileName(fileName);
+  const ext = path.extname(safeFileName).toLowerCase();
+  const baseName = path.basename(safeFileName, ext).trim();
+  if (!safeFileName || !baseName || baseName.startsWith(".") || ![".pdf", ".docx", ".xlsx"].includes(ext)) {
+    return { error: "Nome ou extensão de arquivo inválida. Envie um arquivo salvo com nome válido (.pdf, .docx ou .xlsx).", status: 400 };
+  }
+
+  const documentId = extractDocumentId(safeFileName);
+  const expectedFolder = folderForDocumentId(safeFileName);
+  const requestedFolder = String(targetFolder || "").trim();
+  const folder = requestedFolder || expectedFolder;
+
+  if (!ALLOWED_UPLOAD_FOLDERS.has(folder)) {
+    return { error: "Pasta de destino inválida.", status: 400 };
+  }
+  if (folder !== expectedFolder) {
+    return { error: `O documento "${documentId}" deve ser salvo na pasta "${expectedFolder}".`, status: 400 };
+  }
+
+  return { safeFileName, ext, documentId, targetFolder: folder };
 }
 
 export async function computeFileHash(filePath) {
@@ -391,7 +462,8 @@ export async function importDocument(filePath, documentsRoot) {
     const html = purify.sanitize(rawHtml);
   
     const id = extractDocumentId(filePath);
-    const category = categoryFor(id);
+    const sourceFile = path.relative(documentsRoot, filePath);
+    const category = categoryFor(id, sourceFile);
     const title = extractTitle(titleHtml, text, filePath, id);
   const { revisions } = extractRevisionData(text);
   const date = revisions.at(-1)?.data || text.match(/\b(\d{2}\/\d{2}\/\d{4})\b/)?.[1] || new Date().toLocaleDateString('pt-BR');
@@ -407,7 +479,7 @@ export async function importDocument(filePath, documentsRoot) {
     approvedBy: "Não identificado",
     revisoes: revisions.length ? revisions : [{ rev: revision, data: date, motivo: "Importado do documento", itens: "" }],
     contentHtml: html,
-    sourceFile: path.relative(documentsRoot, filePath),
+    sourceFile,
     sourceHash: crypto.createHash("sha256").update(buffer).digest("hex"),
     updatedAt: new Date().toISOString(),
   };

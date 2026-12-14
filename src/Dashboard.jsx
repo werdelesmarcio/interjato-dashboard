@@ -123,7 +123,7 @@ export default function Dashboard({ user, onLogout }) {
   const toggleRead = async (id, e) => {
     e.stopPropagation();
     try {
-      const response = await fetch(`/api/documents/${id}/review`, {
+      const response = await fetch(`/api/documents/${encodeURIComponent(id)}/review`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       });
@@ -176,7 +176,7 @@ export default function Dashboard({ user, onLogout }) {
 
   const approveDocumentByUser = async (docId) => {
     try {
-      const response = await fetch(`/api/documents/${docId}/user-approve`, {
+      const response = await fetch(`/api/documents/${encodeURIComponent(docId)}/user-approve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       });
@@ -197,7 +197,7 @@ export default function Dashboard({ user, onLogout }) {
 
   const disapproveDocumentByUser = async (docId) => {
     try {
-      const response = await fetch(`/api/documents/${docId}/user-disapprove`, {
+      const response = await fetch(`/api/documents/${encodeURIComponent(docId)}/user-disapprove`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       });
@@ -219,7 +219,7 @@ export default function Dashboard({ user, onLogout }) {
   const markDocumentViewedByAuditor = async (docId, e) => {
     e?.stopPropagation?.();
     try {
-      const response = await fetch(`/api/documents/${docId}/auditor-viewed`, {
+      const response = await fetch(`/api/documents/${encodeURIComponent(docId)}/auditor-viewed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       });

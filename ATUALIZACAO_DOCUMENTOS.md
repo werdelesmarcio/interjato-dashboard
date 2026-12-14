@@ -75,9 +75,9 @@ O log deve registrar `Catálogo atualizado via SQLite`. Um arquivo alterado é m
 
 ## Pastas de Categorias
 
-- `documents/ITs/`: instruções de trabalho
-- `documents/PGs/`: procedimentos
-- `documents/PLs/`: planos
-- `documents/POLs/`: políticas
-- `documents/REGs/`: registros
-- `documents/MSGSI, SoA/`: MSGSI e declaração de aplicabilidade
+- `documents/ITs/`: instruções de trabalho (`IT`)
+- `documents/PGs/`: procedimentos (`PG`)
+- `documents/POLs/`: políticas (`POL`)
+- `documents/REGs/`: registros (`REG`)
+- `documents/MSGSI, SoA/`: MSGSI e declaração de aplicabilidade (`MSGSI`, `SoA`)
+- `documents/Outros/`: demais documentos salvos sem código padrão (ex.: `Catálogo de Serviços.pdf`)
