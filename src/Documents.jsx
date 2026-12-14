@@ -16,6 +16,11 @@ const CATEGORY_ORDER = [
   "Procedimento", "Declaração de Aplicabilidade", "Registros", "Manual", "Outros",
 ];
 
+const getCardName = (doc) => {
+  const base = (doc.sourceFile || "").split(/[\\/]/).pop() || "";
+  return base.replace(/\.[^.]+$/, "").trim() || doc.title;
+};
+
 const getAccent = (category) => CATEGORY_ACCENT[category] || "#8FA0B3";
 const parseDate = (dateStr) => {
     if (!dateStr) return new Date(0);
@@ -314,7 +319,7 @@ export default function Documents() {
     return documents.filter((p) => {
       if (categoryFilter !== "Todos" && p.category !== categoryFilter) return false;
       if (!q) return true;
-      const searchableText = `${p.id} ${p.title}`.toLowerCase();
+      const searchableText = `${p.id} ${p.title} ${getCardName(p)}`.toLowerCase();
       return searchableText.includes(q);
     });
   }, [documents, query, categoryFilter]);
@@ -389,6 +394,7 @@ export default function Documents() {
                 const Icon = ICONS[plan.icon] || FileText;
                 const status = reviewStatus(plan.date);
                 const accent = getAccent(plan.category);
+                const cardName = getCardName(plan);
                 return (
                   <div
                     key={plan.id}
@@ -412,9 +418,9 @@ export default function Documents() {
                     </div>
                     <div>
                       <div className="mono" style={{ fontSize: 11, color: accent, marginBottom: 4, fontWeight: 600 }}>
-                        {plan.id === plan.title ? `REV ${plan.rev}` : `${plan.id} · REV ${plan.rev}`}
+                        {plan.id === cardName ? `REV ${plan.rev}` : `${plan.id} · REV ${plan.rev}`}
                       </div>
-                      <div className="plan-title" style={{ fontSize: 14.5, fontWeight: 600, lineHeight: 1.3, color: "#E7ECF2" }}>{plan.title}</div>
+                      <div className="plan-title" style={{ fontSize: 14.5, fontWeight: 600, lineHeight: 1.3, color: "#E7ECF2" }}>{cardName}</div>
                       {plan.needsReview ? (
                         <div className="plan-needs-review" style={{ marginTop: 8, color: "#FFC24D", fontSize: 11.5, lineHeight: 1.35 }}>
                           Documento alterado. Este arquivo precisa ser revisado.

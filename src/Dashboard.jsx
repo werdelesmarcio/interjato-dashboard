@@ -418,7 +418,7 @@ export default function Dashboard({ user, onLogout }) {
             <Outlet />
         </main>
         <footer className="sgi-app-footer">
-          <span>SGI · INTERJATO</span>
+          <span>SGI · INTERJATO - Versão 2.0</span>
           <span className="sgi-app-footer-license">Licença: GLPI</span>
           <span>Criado pelo Centro de Operações de Segurança - SOC</span>
         </footer>
