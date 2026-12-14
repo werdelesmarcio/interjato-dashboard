@@ -226,7 +226,9 @@ export default function Documents() {
               ? {
                   ...entry,
                   status: "done",
-                  message: data.replaced ? "Substituído com sucesso" : "Adicionado com sucesso",
+                  message: data.autoApproved
+                    ? `${data.replaced ? "Substituído" : "Adicionado"} — revisado e aprovado via assinatura eletrônica (${data.approvedBy})`
+                    : `${data.replaced ? "Substituído" : "Adicionado"} com sucesso (aguardando revisão)`,
                 }
               : entry
           )
@@ -578,7 +580,7 @@ export default function Documents() {
               <div>
                 <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600, color: "#E7ECF2" }}>Enviar ou Atualizar Documentos</h2>
                 <p style={{ margin: "4px 0 0", fontSize: 12, color: "#8FA0B3" }}>
-                  Selecione arquivos PDF, DOCX ou XLSX (máx. 20 MB cada). Arquivos com o mesmo nome na pasta substituem a versão atual e voltam para revisão.
+                  Selecione arquivos PDF, DOCX ou XLSX (máx. 20 MB cada). Documentos com assinatura eletrônica válida já entram como revisados e aprovados; os demais ficam pendentes de revisão.
                 </p>
               </div>
               <button

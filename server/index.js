@@ -12,7 +12,7 @@ import rateLimit from "express-rate-limit";
 import cookieParser from "cookie-parser";
 import { PrismaClient } from "@prisma/client";
 import { body, validationResult } from "express-validator";
-import { importDocument, extractDocumentId, computeFileHash, resolveUploadTarget } from "./importer.js";
+import { importDocument, extractDocumentId, computeFileHash, resolveUploadTarget, inspectFileElectronicSignature } from "./importer.js";
 import { login, logout, verifyToken, setAuthCookie, getUsers, getUserById, updateOwnProfile, addUser, updateUser, deleteUser, mfaSetup, mfaVerifyAndEnable, mfaDisable, ensureDefaultUsers, registerActiveDirectoryUser, activeDirectoryOptions } from "./auth.js";
 
 const prisma = new PrismaClient();
@@ -70,6 +70,16 @@ async function appendAuditLog({ key, type, documentId, documentName, actor, date
 
 async function rebuildCatalog() {
   const previousDocuments = await prisma.document.findMany();
+  const existingEsigRows = await prisma.auditLog.findMany({
+    where: { key: { startsWith: "esig|" } },
+    select: { key: true },
+  });
+  const processedEsigHashes = new Set(
+    existingEsigRows.map((row) => {
+      const parts = row.key.split("|");
+      return `${parts[1]}|${parts.at(-1)}`;
+    })
+  );
   const files = await collectFiles(documentsRoot);
   const activeIds = [];
 
@@ -86,6 +96,36 @@ async function rebuildCatalog() {
           await prisma.$transaction((transaction) => applyDocumentAccess(transaction, candidateId, accessOverride));
           pendingDocumentAccess.delete(candidateId);
         }
+        const esigMarker = `${previous.id}|${fileHash}`;
+        if (
+          !processedEsigHashes.has(esigMarker)
+          && (previous.needsReview || previous.approvedBy === "Não identificado")
+          && previous.userApprovalStatus !== "Desaprovado"
+        ) {
+          const sig = await inspectFileElectronicSignature(filePath);
+          if (sig) {
+            await prisma.document.update({
+              where: { id: previous.id },
+              data: {
+                needsReview: false,
+                approvedBy: sig.signerName,
+                approverRole: null,
+                userApprovalStatus: "Aprovado",
+              },
+            });
+            await appendAuditLog({
+              key: `esig|${previous.id}|${previous.rev || "0"}|${fileHash}`,
+              type: "Aprovação",
+              documentId: previous.id,
+              documentName: previous.title,
+              actor: sig.signerName,
+              date: sig.signedAt || new Date(),
+              status: "Aprovado",
+              details: `Revisão e aprovação reconhecidas via assinatura eletrônica (${sig.provider}) — ${sig.signerName}`,
+            });
+            processedEsigHashes.add(esigMarker);
+          }
+        }
         activeIds.push(previous.id);
         continue;
       }
@@ -95,6 +135,7 @@ async function rebuildCatalog() {
         activeIds.push(document.id);
         const changed = !previous || previous.sourceHash !== document.sourceHash;
         const requestedAccess = pendingDocumentAccess.get(document.id);
+        const sig = document.electronicSignature;
 
         const dbDocData = {
           title: document.title,
@@ -102,10 +143,16 @@ async function rebuildCatalog() {
           icon: document.icon,
           rev: previous && !changed ? previous.rev : document.rev,
           date: previous && !changed ? previous.date : document.date,
-          approvedBy: previous && !changed ? previous.approvedBy : "Não identificado",
+          approvedBy: previous && !changed
+            ? previous.approvedBy
+            : (sig ? sig.signerName : "Não identificado"),
           approverRole: previous && !changed ? previous.approverRole : null,
-          needsReview: previous && !changed ? previous.needsReview : true,
-          userApprovalStatus: previous && !changed ? previous.userApprovalStatus : "Pendente",
+          needsReview: previous && !changed
+            ? previous.needsReview
+            : !sig,
+          userApprovalStatus: previous && !changed
+            ? previous.userApprovalStatus
+            : (sig ? "Aprovado" : "Pendente"),
           auditorViewedAt: previous && !changed ? previous.auditorViewedAt : null,
           auditViewedBy: previous && !changed ? previous.auditViewedBy : null,
           contentHtml: document.contentHtml || "",
@@ -152,9 +199,21 @@ async function rebuildCatalog() {
             documentName: document.title,
             actor: "Sistema",
             date: new Date(),
-            status: "Pendente de revisão",
+            status: sig ? "Aprovado" : "Pendente de revisão",
             details: previous ? "Arquivo substituído ou modificado" : "Arquivo inserido",
           });
+          if (sig) {
+            await appendAuditLog({
+              key: `esig|${document.id}|${dbDocData.rev || "0"}|${document.sourceHash}`,
+              type: "Aprovação",
+              documentId: document.id,
+              documentName: document.title,
+              actor: sig.signerName,
+              date: sig.signedAt || new Date(),
+              status: "Aprovado",
+              details: `Revisão e aprovação reconhecidas via assinatura eletrônica (${sig.provider}) — ${sig.signerName}`,
+            });
+          }
         }
       }
     } catch (error) {
@@ -985,14 +1044,17 @@ app.post(
       }
 
       const docId = extractDocumentId(destPath);
+      const savedDoc = await prisma.document.findUnique({ where: { id: docId } });
+      const autoApproved = Boolean(savedDoc && !savedDoc.needsReview && savedDoc.approvedBy !== "Não identificado");
+
       await appendAuditLog({
         key: `upload|${docId}|${Date.now()}`,
         type: "Alteração",
         documentId: docId,
-        documentName: safeFileName,
+        documentName: savedDoc?.title || safeFileName,
         actor: req.user.name,
         date: new Date(),
-        status: "Pendente de revisão",
+        status: autoApproved ? "Aprovado" : "Pendente de revisão",
         details: existed
           ? `Arquivo substituído via painel admin em ${targetFolder}/${safeFileName}`
           : `Novo arquivo enviado via painel admin para ${targetFolder}/${safeFileName}`,
@@ -1002,6 +1064,8 @@ app.post(
       res.status(existed ? 200 : 201).json({
         ok: true,
         replaced: existed,
+        autoApproved,
+        approvedBy: autoApproved ? savedDoc.approvedBy : null,
         file: `${targetFolder}/${safeFileName}`,
         documentId: docId,
         documents: await formatDocumentsWithRevisions(docs, { includeAccessMetadata: true }),

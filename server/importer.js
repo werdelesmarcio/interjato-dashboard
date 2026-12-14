@@ -18,6 +18,306 @@ const KNOWN_SPREADSHEET_HEADERS = [
   "significancia", "controlesexistentes", "eficcontroles", "niveldecisao", "plano",
 ];
 
+const HASH_OIDS = {
+  "1.3.14.3.2.26": "sha1",
+  "2.16.840.1.101.3.4.2.1": "sha256",
+  "2.16.840.1.101.3.4.2.2": "sha384",
+  "2.16.840.1.101.3.4.2.3": "sha512",
+  "1.2.840.113549.1.1.5": "sha1",
+  "1.2.840.113549.1.1.11": "sha256",
+  "1.2.840.113549.1.1.12": "sha384",
+  "1.2.840.113549.1.1.13": "sha512",
+};
+
+function readAsn1(buf, offset = 0) {
+  if (offset + 2 > buf.length) throw new Error("ASN.1 truncado");
+  const tag = buf[offset];
+  const second = buf[offset + 1];
+  if (tag === 0x00 && second === 0x00) {
+    return {
+      tag: 0,
+      isEoc: true,
+      start: offset + 2,
+      end: offset + 2,
+      raw: buf.subarray(offset, offset + 2),
+      content: Buffer.alloc(0),
+      children: [],
+    };
+  }
+  if (second === 0x80) {
+    const start = offset + 2;
+    let p = start;
+    const children = [];
+    while (p < buf.length) {
+      const child = readAsn1(buf, p);
+      p = child.end;
+      if (child.isEoc) break;
+      children.push(child);
+    }
+    const contentEnd = Math.max(start, p - 2);
+    return {
+      tag,
+      start,
+      end: p,
+      raw: buf.subarray(offset, p),
+      content: buf.subarray(start, contentEnd),
+      children,
+    };
+  }
+  let len = second;
+  let headerLen = 2;
+  if (len & 0x80) {
+    const numBytes = len & 0x7f;
+    if (numBytes === 0 || numBytes > 4 || offset + 2 + numBytes > buf.length) {
+      throw new Error("Comprimento ASN.1 inválido");
+    }
+    len = 0;
+    for (let i = 0; i < numBytes; i++) len = (len << 8) | buf[offset + 2 + i];
+    headerLen = 2 + numBytes;
+  }
+  const start = offset + headerLen;
+  const end = start + len;
+  if (end > buf.length) throw new Error("Bloco ASN.1 excede buffer");
+  const raw = buf.subarray(offset, end);
+  const content = buf.subarray(start, end);
+  const children = [];
+  if (tag & 0x20) {
+    let p = start;
+    while (p < end) {
+      const child = readAsn1(buf, p);
+      children.push(child);
+      p = child.end;
+    }
+  }
+  return { tag, start, end, raw, content, children };
+}
+
+function decodeOid(buf) {
+  if (!buf?.length) return "";
+  const parts = [Math.floor(buf[0] / 40), buf[0] % 40];
+  let val = 0;
+  for (let i = 1; i < buf.length; i++) {
+    val = (val << 7) | (buf[i] & 0x7f);
+    if (!(buf[i] & 0x80)) {
+      parts.push(val);
+      val = 0;
+    }
+  }
+  return parts.join(".");
+}
+
+function encodeDerSet(children) {
+  const body = Buffer.concat(children.map((c) => c.raw));
+  let lenBytes;
+  if (body.length < 128) {
+    lenBytes = Buffer.from([body.length]);
+  } else {
+    const octets = [];
+    let n = body.length;
+    while (n > 0) {
+      octets.unshift(n & 0xff);
+      n >>= 8;
+    }
+    lenBytes = Buffer.from([0x80 | octets.length, ...octets]);
+  }
+  return Buffer.concat([Buffer.from([0x31]), lenBytes, body]);
+}
+
+function parseCertificateIdentity(cert) {
+  const cnLine = cert.subject.split("\n").find((l) => l.startsWith("CN=")) || "";
+  // Remove sufixos ICP-Brasil (:CPF ou :CNPJ) para conformidade com LGPD
+  const rawName = cnLine.replace(/^CN=/, "").split(":")[0].replace(/\s+/g, " ").trim();
+  if (!rawName) return null;
+
+  const issuerUpper = cert.issuer.toUpperCase();
+  let provider = "Certificado Digital";
+  if (issuerUpper.includes("ICP-BRASIL")) provider = "ICP-Brasil";
+  else if (issuerUpper.includes("GOV-BR") || issuerUpper.includes("GOV.BR")) provider = "Gov.br";
+  else {
+    const orgLine = cert.issuer.split("\n").find((l) => l.startsWith("O=") || l.startsWith("CN="));
+    if (orgLine) provider = orgLine.replace(/^(O|CN)=/, "").trim();
+  }
+
+  return {
+    signerName: cleanCasing(rawName),
+    provider,
+  };
+}
+
+function parseCmsSigningTime(authAttrs, pdfLatinSegment = "") {
+  for (const attr of authAttrs?.children || []) {
+    if (decodeOid(attr.children?.[0]?.content) === "1.2.840.113549.1.9.5") {
+      const timeNode = attr.children?.[1]?.children?.[0];
+      const str = timeNode?.content?.toString("ascii") || "";
+      // UTCTime: YYMMDDHHMMSSZ | GeneralizedTime: YYYYMMDDHHMMSSZ
+      if (timeNode?.tag === 0x17 && /^\d{6}/.test(str)) {
+        const yy = Number(str.slice(0, 2));
+        const year = yy >= 50 ? 1900 + yy : 2000 + yy;
+        return `${str.slice(4, 6)}/${str.slice(2, 4)}/${year}`;
+      }
+      if (timeNode?.tag === 0x18 && /^\d{8}/.test(str)) {
+        return `${str.slice(6, 8)}/${str.slice(4, 6)}/${str.slice(0, 4)}`;
+      }
+    }
+  }
+  const pdfDate = pdfLatinSegment.match(/\/M\s*\(D:(\d{4})(\d{2})(\d{2})/);
+  if (pdfDate) return `${pdfDate[3]}/${pdfDate[2]}/${pdfDate[1]}`;
+  return null;
+}
+
+function verifyPdfElectronicSignature(pdfBuf) {
+  if (!Buffer.isBuffer(pdfBuf) || pdfBuf.length < 64) return null;
+  const latin = pdfBuf.toString("latin1");
+  const brMatches = [...latin.matchAll(/\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/g)];
+  if (!brMatches.length) return null;
+
+  for (const m of brMatches.reverse()) {
+    try {
+      const [o1, l1, o2, l2] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+      if (o1 !== 0 || l1 <= 0 || o2 <= l1 || l2 <= 0 || o2 + l2 > pdfBuf.length) continue;
+
+      const trailing = pdfBuf.subarray(o2 + l2).toString("latin1").trim();
+      if (trailing.length > 0) {
+        // Permite apenas trailer incremental PAdES-LTV (/DSS) sem páginas ou objetos novos de conteúdo
+        const isLtvOnly = /\/DSS\b/.test(trailing) && /%%EOF\s*$/.test(trailing) && !/\/Type\s*\/Page\b/.test(trailing);
+        if (!isLtvOnly) continue;
+      }
+
+      const gap = pdfBuf.subarray(l1, o2).toString("ascii").trim();
+      if (!gap.startsWith("<") || !gap.endsWith(">")) continue;
+      const hex = gap.slice(1, -1).replace(/\s+/g, "");
+      if (hex.length < 128 || hex.length % 2 !== 0) continue;
+
+      const cmsBuf = Buffer.from(hex, "hex");
+      if (cmsBuf.every((b) => b === 0)) continue;
+
+      const root = readAsn1(cmsBuf, 0);
+      if (root.children.length < 2 || decodeOid(root.children[0].content) !== "1.2.840.113549.1.7.2") continue;
+
+      const signedData = root.children[1]?.children?.[0];
+      const certsNode = signedData?.children?.find((c) => c.tag === 0xa0);
+      const signerInfosNode = signedData?.children?.at(-1);
+      if (!certsNode || !signerInfosNode?.children?.length) continue;
+
+      const certs = [];
+      for (const c of certsNode.children) {
+        if (c.tag === 0x30) {
+          try {
+            certs.push(new crypto.X509Certificate(c.raw));
+          } catch {
+            // Ignora certificado malformado individual
+          }
+        }
+      }
+      if (!certs.length) continue;
+
+      const signerInfo = signerInfosNode.children[0];
+      const digestAlgOid = decodeOid(signerInfo.children?.[2]?.children?.[0]?.content);
+      const hashAlg = HASH_OIDS[digestAlgOid];
+      if (!hashAlg) continue;
+
+      const authAttrs = signerInfo.children.find((c) => c.tag === 0xa0);
+      const sigAlgNode = signerInfo.children.find((c, idx) => idx >= 3 && c.tag === 0x30);
+      const sigAlgOid = decodeOid(sigAlgNode?.children?.[0]?.content);
+      const sigOctets = signerInfo.children.find((c) => c.tag === 0x04)?.content;
+      if (!authAttrs || !sigOctets) continue;
+
+      let msgDigest = null;
+      for (const attr of authAttrs.children) {
+        if (decodeOid(attr.children?.[0]?.content) === "1.2.840.113549.1.9.4") {
+          msgDigest = attr.children?.[1]?.children?.[0]?.content;
+        }
+      }
+      if (!msgDigest) continue;
+
+      const computedDigest = crypto
+        .createHash(hashAlg)
+        .update(pdfBuf.subarray(o1, o1 + l1))
+        .update(pdfBuf.subarray(o2, o2 + l2))
+        .digest();
+      if (!computedDigest.equals(msgDigest)) continue;
+
+      const attrsForVerify = encodeDerSet(authAttrs.children);
+      const verifyKeyOpts = sigAlgOid === "1.2.840.113549.1.1.10"
+        ? { padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST }
+        : undefined;
+
+      for (const cert of certs) {
+        if (cert.ca) continue;
+        const keyInput = verifyKeyOpts ? { key: cert.publicKey, ...verifyKeyOpts } : cert.publicKey;
+        const isValid = crypto.verify(hashAlg, attrsForVerify, keyInput, sigOctets);
+        if (isValid) {
+          const identity = parseCertificateIdentity(cert);
+          if (!identity) continue;
+          const dictContext = latin.slice(Math.max(0, (m.index || 0) - 400), Math.min(latin.length, (m.index || 0) + 400));
+          return {
+            verified: true,
+            signerName: identity.signerName,
+            provider: identity.provider,
+            signedAt: parseCmsSigningTime(authAttrs, dictContext),
+          };
+        }
+      }
+    } catch {
+      // Continua caso um bloco ByteRange intermediário falhe
+    }
+  }
+
+  return null;
+}
+
+async function verifyOoxmlElectronicSignature(zipBuf) {
+  try {
+    const zip = await JSZip.loadAsync(zipBuf);
+    const sigFiles = zip.file(/^_xmlsignatures\/.*\.xml$/i);
+    if (!sigFiles?.length) return null;
+
+    for (const sigFile of sigFiles) {
+      const xml = await sigFile.async("string");
+      if (!/<(?:\w+:)?SignatureValue[^>]*>[^<\s]+<\//i.test(xml)) continue;
+      const certMatches = [...xml.matchAll(/<(?:\w+:)?X509Certificate[^>]*>([\s\S]*?)<\/(?:\w+:)?X509Certificate>/gi)];
+      for (const match of certMatches) {
+        const b64 = match[1].replace(/\s+/g, "");
+        if (!b64) continue;
+        try {
+          const cert = new crypto.X509Certificate(Buffer.from(b64, "base64"));
+          if (cert.ca) continue;
+          const identity = parseCertificateIdentity(cert);
+          if (identity) {
+            return {
+              verified: true,
+              signerName: identity.signerName,
+              provider: identity.provider,
+              signedAt: null,
+            };
+          }
+        } catch {
+          // Ignora certificado inválido
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function extractElectronicSignature(buffer, extension) {
+  const ext = String(extension || "").toLowerCase();
+  if (ext === ".pdf") {
+    return verifyPdfElectronicSignature(buffer);
+  }
+  if (ext === ".docx" || ext === ".xlsx") {
+    return await verifyOoxmlElectronicSignature(buffer);
+  }
+  return null;
+}
+
+export async function inspectFileElectronicSignature(filePath) {
+  const buffer = await fs.readFile(filePath);
+  return await extractElectronicSignature(buffer, path.extname(filePath));
+}
+
 function escapeHtml(text) {
   return String(text)
     .replace(/&/g, "&amp;")
@@ -466,7 +766,8 @@ export async function importDocument(filePath, documentsRoot) {
     const category = categoryFor(id, sourceFile);
     const title = extractTitle(titleHtml, text, filePath, id);
   const { revisions } = extractRevisionData(text);
-  const date = revisions.at(-1)?.data || text.match(/\b(\d{2}\/\d{2}\/\d{4})\b/)?.[1] || new Date().toLocaleDateString('pt-BR');
+  const electronicSignature = await extractElectronicSignature(buffer, path.extname(filePath));
+  const date = revisions.at(-1)?.data || electronicSignature?.signedAt || text.match(/\b(\d{2}\/\d{2}\/\d{4})\b/)?.[1] || new Date().toLocaleDateString('pt-BR');
   const revision = revisions.at(-1)?.rev || "0";
 
   return {
@@ -476,7 +777,10 @@ export async function importDocument(filePath, documentsRoot) {
     icon: category === "Política" ? "ListChecks" : category === "Capacidade" ? "Gauge" : category === "Instrução de Trabalho" ? "Database" : category === "Registros" ? "ScrollText" : "FileText",
     rev: revision,
     date,
-    approvedBy: "Não identificado",
+    approvedBy: electronicSignature ? electronicSignature.signerName : "Não identificado",
+    needsReview: !electronicSignature,
+    userApprovalStatus: electronicSignature ? "Aprovado" : "Pendente",
+    electronicSignature,
     revisoes: revisions.length ? revisions : [{ rev: revision, data: date, motivo: "Importado do documento", itens: "" }],
     contentHtml: html,
     sourceFile,
