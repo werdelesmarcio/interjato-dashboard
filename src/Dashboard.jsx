@@ -4,7 +4,7 @@ import DocumentViewer from './DocumentViewer';
 import { DashboardContext } from './DashboardContext';
 import {
   LogOut, AlertTriangle, User, Users,
-  LayoutDashboard, BookOpen, GanttChartSquare, Menu, X
+  LayoutDashboard, BookOpen, GanttChartSquare, Menu, X, Sparkles
 } from "lucide-react";
 
 const parseDate = (dateStr) => {
@@ -60,6 +60,7 @@ const NavLink = ({ to, icon: Icon, children }) => {
 const ROUTE_TITLES = {
   "/dashboard": "Visão Geral",
   "/documents": "Documentos do SGI",
+  "/assistant": "Assistente IA · SGI",
   "/non-conformities": "Não-Conformidades",
   "/logs": "Logs de Auditoria",
   "/users": "Gerenciamento de Usuários",
@@ -325,6 +326,7 @@ export default function Dashboard({ user, onLogout }) {
       <nav style={{ display: 'flex', flexDirection: 'column', gap: '8px', flex: 1 }}>
         <NavLink to="/dashboard" icon={LayoutDashboard}>Dashboard</NavLink>
         <NavLink to="/documents" icon={BookOpen}>Documentos</NavLink>
+        <NavLink to="/assistant" icon={Sparkles}>Assistente IA</NavLink>
         {user.role !== 'leitor' && <NavLink to="/non-conformities" icon={AlertTriangle}>Não-Conformidades</NavLink>}
         {user.role !== 'leitor' && <NavLink to="/logs" icon={GanttChartSquare}>Logs</NavLink>}
         {user.role === 'admin' && <NavLink to="/users" icon={Users}>Usuários</NavLink>}

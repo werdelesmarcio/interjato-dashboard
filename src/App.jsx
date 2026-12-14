@@ -9,6 +9,7 @@ import Users from './Users';
 import Profile from './Profile';
 import Logs from './Logs';
 import NonConformities from './NonConformities';
+import Assistant from './Assistant';
 
 function App() {
   const [user, setUser] = useState(null);
@@ -94,6 +95,7 @@ function App() {
           <Route index element={<Navigate to="/dashboard" replace />} />
           <Route path="dashboard" element={<DashboardPage />} />
           <Route path="documents" element={<Documents />} />
+          <Route path="assistant" element={<Assistant />} />
           <Route path="users" element={user && user.role === 'admin' ? <Users /> : <Navigate to="/dashboard" />} />
           <Route path="profile" element={<Profile onProfileUpdate={setUser} />} />
           <Route path="non-conformities" element={user?.role === 'leitor' ? <Navigate to="/documents" /> : <NonConformities user={user} />} />

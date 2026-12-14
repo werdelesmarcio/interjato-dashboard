@@ -13,6 +13,7 @@ import cookieParser from "cookie-parser";
 import { PrismaClient } from "@prisma/client";
 import { body, validationResult } from "express-validator";
 import { importDocument, extractDocumentId, computeFileHash, resolveUploadTarget, inspectFileElectronicSignature } from "./importer.js";
+import { askAssistant, getAssistantStatus } from "./assistant.js";
 import { login, logout, verifyToken, setAuthCookie, getUsers, getUserById, updateOwnProfile, addUser, updateUser, deleteUser, mfaSetup, mfaVerifyAndEnable, mfaDisable, ensureDefaultUsers, registerActiveDirectoryUser, activeDirectoryOptions } from "./auth.js";
 
 const prisma = new PrismaClient();
@@ -1392,6 +1393,44 @@ app.post("/api/documents/:id/auditor-viewed", verifyToken, async (req, res) => {
     });
   } catch {
     res.status(500).json({ message: "Erro ao marcar como visualizado." });
+  }
+});
+
+// Assistente IA do SGI (Estilo NotebookLM com Grounding nos Documentos Autorizados)
+const assistantLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20,
+  message: { message: "Limite de perguntas por minuto atingido. Aguarde alguns instantes." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+app.get("/api/assistant/status", verifyToken, (_req, res) => {
+  res.json(getAssistantStatus());
+});
+
+app.post("/api/assistant/ask", verifyToken, assistantLimiter, async (req, res) => {
+  try {
+    const { question, history, documentIds } = req.body || {};
+    const allowedDocuments = await findDocumentsForUser(req.user);
+    const result = await askAssistant({
+      question,
+      history,
+      allowedDocuments,
+      selectedDocumentIds: Array.isArray(documentIds) ? documentIds : null,
+      dataDir: path.join(root, ".data"),
+    });
+    res.json(result);
+  } catch (error) {
+    const status = error?.status || 500;
+    if (status === 500) {
+      console.error("Erro no Assistente IA:", error);
+    }
+    res.status(status).json({
+      message: status === 500
+        ? "Não foi possível consultar a API do Gemini no momento. Verifique a chave GEMINI_API_KEY e a conexão."
+        : error.message,
+    });
   }
 });
 
